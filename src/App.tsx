@@ -1,0 +1,1490 @@
+import * as Dialog from "@radix-ui/react-dialog";
+import * as AlertDialog from "@radix-ui/react-alert-dialog";
+import {
+  Activity,
+  CalendarDays,
+  Check,
+  ChevronRight,
+  Cloud,
+  CloudOff,
+  Clock3,
+  Database,
+  Dumbbell,
+  FileUp,
+  Footprints,
+  Gauge,
+  HeartPulse,
+  LayoutDashboard,
+  LoaderCircle,
+  LogOut,
+  Plus,
+  Sparkles,
+  Upload,
+  UserRound,
+  X,
+  Zap,
+} from "lucide-react";
+import { useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
+import { useTrainingCloud } from "./hooks/useTrainingCloud";
+import { cn } from "./lib/utils";
+import type {
+  AthleteMetrics,
+  CheckIn,
+  CoachRating,
+  CoachRatingEvent,
+  HyroxDay,
+  UploadRecord,
+} from "./types/training";
+
+type View = "today" | "plan" | "upload" | "profile";
+type SessionKind = "rest" | "easy" | "hyrox" | "long";
+
+type Session = {
+  id: string;
+  day: string;
+  date: string;
+  title: string;
+  detail: string;
+  kind: SessionKind;
+};
+
+type CoachPreferenceModel = {
+  feedbackCount: number;
+  intensityBias: number;
+  alignmentRate: number | null;
+  label: string;
+};
+
+type TrainingTargets = {
+  easyHrLow: number;
+  easyHrHigh: number;
+  easyPowerLow: number;
+  easyPowerHigh: number;
+  vdot: number | null;
+  paces: null | {
+    easySlow: number;
+    easyFast: number;
+    marathon: number;
+    threshold: number;
+    interval: number;
+  };
+};
+
+const defaultMetrics: AthleteMetrics = {
+  measuredAt: "2026-06-10",
+  source: "Garmin Threshold",
+  vo2Max: 41,
+  hrMax: 209,
+  ltHr: 192,
+  ltPaceSeconds: 353,
+  ltPower: 299,
+  weightKg: 74,
+};
+
+const weekdaySessions: Session[] = [
+  { id: "mon", day: "จ.", date: "20", title: "Recovery buffer", detail: "กันไว้สำหรับวันที่งานหนัก", kind: "rest" },
+  { id: "tue", day: "อ.", date: "21", title: "Easy run", detail: "30 นาที · HR 155–168", kind: "easy" },
+  { id: "wed", day: "พ.", date: "22", title: "Recovery run", detail: "25 นาที · เบากว่าวันอังคาร", kind: "easy" },
+  { id: "thu", day: "พฤ.", date: "23", title: "Recovery buffer", detail: "พัก หรือ mobility 10 นาที", kind: "rest" },
+  { id: "fri", day: "ศ.", date: "24", title: "Easy run", detail: "35 นาที · RPE 2–3", kind: "easy" },
+];
+
+function getSessions(hyroxDay: HyroxDay, targets: TrainingTargets): Session[] {
+  const dynamicWeekdays = weekdaySessions.map((session) => {
+    if (session.id === "tue") return { ...session, detail: `30 นาที · HR ${targets.easyHrLow}–${targets.easyHrHigh}` };
+    if (session.id === "fri") return { ...session, detail: `35 นาที · HR ${targets.easyHrLow}–${targets.easyHrHigh} · RPE 2–3` };
+    return session;
+  });
+  const weekend: Session[] = hyroxDay === "sat"
+    ? [
+        { id: "sat", day: "ส.", date: "25", title: "HYROX", detail: "16:10 · คลาส 60 นาที · วันหนักหลัก", kind: "hyrox" },
+        { id: "sun", day: "อา.", date: "26", title: "Easy long · conditional", detail: "35–45 นาที · เช็กขา 10 นาทีแรกหลัง HYROX", kind: "long" },
+      ]
+    : [
+        { id: "sat", day: "ส.", date: "25", title: "Long easy", detail: "35–45 นาที · ไม่เร่งปิดงาน", kind: "long" },
+        { id: "sun", day: "อา.", date: "26", title: "HYROX", detail: "คลาส 60 นาที · ปรับโหลดตามขาจาก Long run", kind: "hyrox" },
+      ];
+  return [...dynamicWeekdays, ...weekend];
+}
+
+const races = [
+  { date: "25 ต.ค. 2026", days: 97, name: "Saucony 10K", distance: "10.6 กม.", role: "Benchmark", purpose: "ทดสอบความเร็ว 10K" },
+  { date: "28 พ.ย. 2026", days: 131, name: "Amazing Thailand Marathon Bangkok", distance: "Half Marathon", role: "Race B", purpose: "Dress rehearsal ก่อนสนามเป้าหมาย" },
+  { date: "20 ธ.ค. 2026", days: 153, name: "Bangsaen21", distance: "21.1 กม.", role: "Race A", purpose: "เป้าหมาย Sub‑2" },
+] as const;
+
+const navItems = [
+  { id: "today" as const, label: "วันนี้", icon: LayoutDashboard },
+  { id: "plan" as const, label: "ตาราง", icon: CalendarDays },
+  { id: "upload" as const, label: "อัปโหลด", icon: Upload },
+  { id: "profile" as const, label: "โปรไฟล์", icon: UserRound },
+];
+
+const sessionIcon: Record<SessionKind, typeof Activity> = {
+  rest: Clock3,
+  easy: Footprints,
+  hyrox: Dumbbell,
+  long: Activity,
+};
+
+function formatPace(totalSeconds: number) {
+  const rounded = Math.round(totalSeconds);
+  const minutes = Math.floor(rounded / 60);
+  const seconds = rounded % 60;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+function parsePace(value: string) {
+  const match = value.trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return null;
+  const minutes = Number(match[1]);
+  const seconds = Number(match[2]);
+  return seconds < 60 ? minutes * 60 + seconds : null;
+}
+
+function parseDuration(value: string) {
+  const parts = value.trim().split(":").map(Number);
+  if (parts.some((part) => !Number.isFinite(part)) || parts.length < 2 || parts.length > 3) return null;
+  const [hours, minutes, seconds] = parts.length === 3 ? parts : [0, parts[0], parts[1]];
+  if (minutes >= 60 || seconds >= 60) return null;
+  return hours * 3600 + minutes * 60 + seconds;
+}
+
+function formatDuration(totalSeconds?: number) {
+  if (!totalSeconds) return "";
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`
+    : `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+function calculateVdot(distanceKm?: number, timeSeconds?: number) {
+  if (!distanceKm || !timeSeconds || distanceKm <= 0 || timeSeconds <= 0) return null;
+  const minutes = timeSeconds / 60;
+  const velocity = (distanceKm * 1000) / minutes;
+  const oxygenCost = -4.6 + 0.182258 * velocity + 0.000104 * velocity * velocity;
+  const sustainableFraction = 0.8 + 0.1894393 * Math.exp(-0.012778 * minutes) + 0.2989558 * Math.exp(-0.1932605 * minutes);
+  const vdot = oxygenCost / sustainableFraction;
+  return Number.isFinite(vdot) && vdot > 0 ? vdot : null;
+}
+
+function paceAtVdotFraction(vdot: number, fraction: number) {
+  const oxygen = vdot * fraction;
+  const a = 0.000104;
+  const b = 0.182258;
+  const c = -(oxygen + 4.6);
+  const velocity = (-b + Math.sqrt(b * b - 4 * a * c)) / (2 * a);
+  return 60000 / velocity;
+}
+
+function getTrainingTargets(metrics: AthleteMetrics): TrainingTargets {
+  const easyHrHigh = metrics.vt1Hr || Math.round(metrics.ltHr * 0.875);
+  const easyHrLow = metrics.vt1Hr ? Math.max(90, metrics.vt1Hr - 15) : Math.round(metrics.ltHr * 0.81);
+  const vdot = calculateVdot(metrics.benchmarkDistanceKm, metrics.benchmarkTimeSeconds);
+  return {
+    easyHrLow,
+    easyHrHigh,
+    easyPowerLow: Math.round(metrics.ltPower * 0.7),
+    easyPowerHigh: Math.round(metrics.ltPower * 0.79),
+    vdot,
+    paces: vdot
+      ? {
+          easySlow: paceAtVdotFraction(vdot, 0.65),
+          easyFast: paceAtVdotFraction(vdot, 0.74),
+          marathon: paceAtVdotFraction(vdot, 0.8),
+          threshold: paceAtVdotFraction(vdot, 0.88),
+          interval: paceAtVdotFraction(vdot, 0.98),
+        }
+      : null,
+  };
+}
+
+function clamp(value: number, min: number, max: number) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function getCoachPreferenceModel(events: CoachRatingEvent[]): CoachPreferenceModel {
+  const ordered = [...events].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  let intensityBias = 0;
+  let aligned = 0;
+
+  ordered.forEach((event, index) => {
+    if (event.rating === "right") aligned += 1;
+    const direction = event.rating === "too_easy" ? 1 : event.rating === "too_hard" ? -1 : 0;
+    const learningRate = 0.06 / Math.sqrt(index + 1);
+    intensityBias = clamp(intensityBias + direction * learningRate, -0.15, 0.15);
+  });
+
+  return {
+    feedbackCount: ordered.length,
+    intensityBias,
+    alignmentRate: ordered.length ? aligned / ordered.length : null,
+    label: intensityBias > 0.025 ? "เอนทางเพิ่มโหลด" : intensityBias < -0.025 ? "เอนทางระวังโหลด" : "สมดุล",
+  };
+}
+
+function getLocalCoachFeedback(checkIns: Record<string, CheckIn>, sessions: Session[], preference: CoachPreferenceModel) {
+  const orderedSessions = sessions
+    .map((session) => ({ session, checkIn: checkIns[session.id] }))
+    .filter((entry): entry is { session: Session; checkIn: CheckIn } => Boolean(entry.checkIn));
+  const ordered = orderedSessions.map((entry) => entry.checkIn);
+  const latest = ordered[ordered.length - 1];
+  const recommendationId = latest?.completedAt
+    ? `coach:${latest.sessionId}:${latest.completedAt}`
+    : latest
+      ? `coach:${latest.sessionId}:draft`
+      : "coach:initial:v1";
+  const learnedConfidence = Math.min(18, preference.feedbackCount * 3);
+  const dataConfidence = Math.min(18, ordered.length * 5);
+  const preferenceNote = preference.feedbackCount
+    ? `${preference.feedbackCount} feedback · ${preference.label}`
+    : "ยังไม่มี preference feedback";
+
+  if (ordered.length === 0) {
+    return {
+      recommendationId,
+      title: "รอ baseline ครั้งแรก",
+      body: "หลังวิ่งให้ใส่เวลา ระยะ RPE การนอน และอาการล้า ระบบจะเริ่มปรับงานครั้งถัดไปโดยไม่ต้องใช้ API",
+      action: "เป้าหมายแรก: Easy run 30 นาที",
+      pace: "ยังไม่กำหนดเพซ",
+      confidence: 42 + learnedConfidence,
+      preferenceNote,
+      safetyLock: false,
+    };
+  }
+
+  const sleep = Number(latest.sleep || 0);
+  const paceSamples = orderedSessions
+    .filter((entry) => entry.session.kind === "easy" || entry.session.kind === "long")
+    .map(({ checkIn: entry }) => {
+      const minutes = Number(entry.actualMinutes || 0);
+      const distance = Number(entry.distanceKm || 0);
+      return minutes > 0 && distance > 0 && entry.rpe <= 5 && !entry.pain ? (minutes * 60) / distance : null;
+    })
+    .filter((pace): pace is number => pace !== null && Number.isFinite(pace));
+  const sortedPaces = [...paceSamples].sort((a, b) => a - b);
+  const observedPace = sortedPaces.length ? sortedPaces[Math.floor(sortedPaces.length / 2)] : null;
+  const pace = observedPace
+    ? `Easy pace ที่สังเกตได้ ${formatPace(observedPace)}/กม. (${paceSamples.length}/3 samples)`
+    : "ใส่เวลาและระยะเพื่อเรียนรู้เพซจริง";
+
+  if (latest.pain) {
+    return {
+      recommendationId,
+      title: "พักการเพิ่มโหลด",
+      body: `มี pain flag${latest.note ? `: ${latest.note}` : ""} ระบบจะไม่เสนอเพิ่มระยะหรือความเร็วจนกว่าอาการจะหาย`,
+      action: "เปลี่ยน session ถัดไปเป็นพักหรือเดินเบา",
+      pace,
+      confidence: 96,
+      preferenceNote: "Safety rule ล็อกอยู่ · feedback ไม่สามารถเพิ่มโหลดได้",
+      safetyLock: true,
+    };
+  }
+
+  if (latest.rpe >= 7 || latest.soreness >= 3 || (sleep > 0 && sleep < 6)) {
+    const reduction = Math.round(clamp(20 - preference.intensityBias * 40, 15, 25));
+    return {
+      recommendationId,
+      title: "ลดโหลดครั้งถัดไป",
+      body: "RPE, ความล้า หรือการนอนอยู่ในระดับที่ไม่ควรเพิ่มงาน แม้หัวใจอาจยังรู้สึกไหว",
+      action: `ลดเวลาวิ่ง ${reduction}% และคง Easy effort`,
+      pace,
+      confidence: Math.min(92, 68 + dataConfidence + learnedConfidence),
+      preferenceNote,
+      safetyLock: false,
+    };
+  }
+
+  if (ordered.length < 3) {
+    return {
+      recommendationId,
+      title: "เก็บ baseline ต่อ",
+      body: `ได้รับข้อมูลแล้ว ${ordered.length}/3 ครั้ง ยังเร็วเกินไปที่จะขยับเพซหรือ volume จาก session เดียว`,
+      action: "ทำ session ถัดไปตามแผนเดิม",
+      pace,
+      confidence: Math.min(78, 46 + dataConfidence + learnedConfidence),
+      preferenceNote,
+      safetyLock: false,
+    };
+  }
+
+  const progressionAction = preference.intensityBias > 0.04
+    ? "เพิ่มเวลา Easy ครั้งถัดไป 5 นาที โดยไม่เพิ่ม effort"
+    : "คงเวลาและ effort เดิมอีกหนึ่งสัปดาห์";
+  return {
+    recommendationId,
+    title: "ตอบสนองได้ดี",
+    body: "สาม session ล่าสุดไม่พบสัญญาณที่ต้องลดโหลด แต่ช่วง Return to Run ยังเน้นความต่อเนื่องก่อนความเร็ว",
+    action: progressionAction,
+    pace,
+    confidence: Math.min(92, 60 + dataConfidence + learnedConfidence),
+    preferenceNote,
+    safetyLock: false,
+  };
+}
+
+function App() {
+  const [view, setView] = useState<View>("today");
+  const cloud = useTrainingCloud(defaultMetrics);
+  const { checkIns, uploads, hyroxDay, metrics, coachRatings } = cloud;
+  const targets = useMemo(() => getTrainingTargets(metrics), [metrics]);
+  const sessions = useMemo(() => getSessions(hyroxDay, targets), [hyroxDay, targets]);
+
+  const completedRuns = useMemo(
+    () => sessions.filter((session) => session.kind === "easy" || session.kind === "long").filter((session) => checkIns[session.id]).length,
+    [checkIns, sessions],
+  );
+
+  function handleNavigate(nextView: View) {
+    setView(nextView);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function reportSaveError(error: unknown) {
+    toast.error(error instanceof Error ? error.message : "บันทึกขึ้น cloud ไม่สำเร็จ");
+  }
+
+  if (!cloud.authReady || (cloud.configured && cloud.session && !cloud.dataReady)) {
+    return <LoadingScreen label={cloud.session ? "กำลังโหลดข้อมูลการซ้อม" : "กำลังตรวจบัญชีผู้ใช้"} />;
+  }
+
+  if (cloud.configured && !cloud.session) {
+    return <AuthScreen onSignIn={cloud.signInWithEmail} />;
+  }
+
+  return (
+    <div className="min-h-dvh bg-paper text-ink lg:grid lg:grid-cols-[17rem_minmax(0,1fr)]">
+      <Sidebar currentView={view} onNavigate={handleNavigate} />
+
+      <main className="min-w-0 pb-28 lg:pb-10">
+        <header className="flex items-center justify-between border-b border-ink/15 px-5 py-4 sm:px-8 lg:px-10">
+          <div>
+            <p className="font-display text-xs font-semibold uppercase text-ink/50">Road to Bangsaen21</p>
+            <h1 className="font-display text-xl font-semibold text-balance sm:text-2xl">
+              {view === "today" && "กลับมาวิ่งอย่างฉลาด"}
+              {view === "plan" && "แผนฝึก 22 สัปดาห์"}
+              {view === "upload" && "นำเข้ากิจกรรม"}
+              {view === "profile" && "ข้อมูลนักวิ่ง"}
+            </h1>
+          </div>
+          <div className="hidden items-center gap-3 sm:flex">
+            <div className="text-right">
+              <p className="text-sm font-medium">อ๊อฟ</p>
+              <p className="max-w-48 truncate text-xs text-ink/55">{cloud.session?.user.email || "Preview mode"}</p>
+            </div>
+            <div className="grid size-11 place-items-center rounded-full bg-ink font-display font-semibold text-sheet">OF</div>
+            {cloud.session && (
+              <button
+                type="button"
+                onClick={() => void cloud.signOut().catch(reportSaveError)}
+                className="grid size-11 place-items-center border border-ink/20 outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral"
+                aria-label="ออกจากระบบ"
+              >
+                <LogOut aria-hidden="true" className="size-5" />
+              </button>
+            )}
+          </div>
+        </header>
+
+        <CloudStatusBar configured={cloud.configured} state={cloud.syncState} error={cloud.cloudError} />
+
+        {view === "today" && <TodayView sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} completedRuns={completedRuns} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} coachRatings={coachRatings} onSaveCoachRating={cloud.saveCoachRating} onNavigate={handleNavigate} />}
+        {view === "plan" && <PlanView sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} />}
+        {view === "upload" && <UploadView uploads={uploads} onUpload={cloud.uploadActivityFiles} cloudEnabled={cloud.configured} />}
+        {view === "profile" && <ProfileView metrics={metrics} onSaveThreshold={cloud.saveThreshold} onSaveBenchmark={cloud.saveBenchmark} targets={targets} />}
+      </main>
+
+      <MobileNav currentView={view} onNavigate={handleNavigate} />
+    </div>
+  );
+}
+
+function LoadingScreen({ label }: { label: string }) {
+  return (
+    <main className="grid min-h-dvh place-items-center bg-paper p-6 text-ink">
+      <div className="border border-ink bg-sheet p-8 text-center shadow-sm">
+        <LoaderCircle aria-hidden="true" className="mx-auto size-8 text-coral" />
+        <h1 className="mt-5 font-display text-2xl font-semibold text-balance">{label}</h1>
+        <p className="mt-2 text-sm text-pretty text-ink/55">กำลังเชื่อมข้อมูลจาก Supabase</p>
+      </div>
+    </main>
+  );
+}
+
+function AuthScreen({ onSignIn }: { onSignIn: (email: string) => Promise<void> }) {
+  const [email, setEmail] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [sent, setSent] = useState(false);
+  const [error, setError] = useState("");
+
+  async function handleSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    setSubmitting(true);
+    setError("");
+    try {
+      await onSignIn(email.trim());
+      setSent(true);
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : "ส่งลิงก์เข้าสู่ระบบไม่สำเร็จ");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <main className="grid min-h-dvh bg-paper text-ink lg:grid-cols-[minmax(0,1.1fr)_minmax(22rem,0.9fr)]">
+      <section className="paper-grid flex min-h-80 flex-col justify-between border-b border-ink p-7 sm:p-12 lg:min-h-dvh lg:border-b-0 lg:border-r lg:p-16">
+        <div className="flex items-center gap-3">
+          <div className="grid size-11 place-items-center bg-coral"><Footprints aria-hidden="true" className="size-5" /></div>
+          <div><p className="font-display text-xl font-semibold">SUB/2</p><p className="text-xs text-ink/50">Personal run lab</p></div>
+        </div>
+        <div className="max-w-3xl py-16">
+          <p className="font-display text-xs font-semibold uppercase text-coral">Road to Bangsaen21</p>
+          <h1 className="mt-5 font-display text-5xl font-semibold text-balance sm:text-7xl">ข้อมูลการซ้อมอยู่กับคุณทุกอุปกรณ์</h1>
+          <p className="mt-6 max-w-xl text-base leading-7 text-pretty text-ink/60">เข้าสู่ระบบด้วยลิงก์ทางอีเมล เพื่อบันทึก Threshold, check-in และไฟล์กิจกรรมลงพื้นที่ส่วนตัวบน Supabase</p>
+        </div>
+        <p className="text-sm text-ink/45">Vercel · Supabase Auth · Private Storage</p>
+      </section>
+      <section className="grid place-items-center bg-ink p-6 text-sheet sm:p-12">
+        <div className="w-full max-w-md">
+          <Database aria-hidden="true" className="size-8 text-coral" />
+          <h2 className="mt-6 font-display text-3xl font-semibold text-balance">เข้าสู่ Run Lab</h2>
+          <p className="mt-3 text-sm leading-6 text-pretty text-sheet/60">ไม่ต้องตั้งรหัสผ่าน ระบบจะส่ง Magic Link ที่ใช้ได้ครั้งเดียวไปยังอีเมล</p>
+          {sent ? (
+            <div className="mt-8 border border-coral bg-coral p-5 text-ink" role="status">
+              <p className="font-display font-semibold">ส่งลิงก์แล้ว</p>
+              <p className="mt-1 text-sm text-pretty">เปิดอีเมลของ {email} แล้วกดลิงก์เพื่อกลับมาที่แอป</p>
+              <button type="button" onClick={() => setSent(false)} className="mt-4 min-h-11 text-sm font-semibold underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ink">ใช้อีเมลอื่น</button>
+            </div>
+          ) : (
+            <form onSubmit={handleSubmit} className="mt-8 grid gap-4">
+              <label className="grid gap-2 text-sm font-medium">อีเมล<input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} className="min-h-12 border border-sheet/25 bg-transparent px-3 text-base outline-none focus:border-sheet focus:ring-2 focus:ring-coral" placeholder="you@example.com" /></label>
+              {error && <p role="alert" className="border-l-4 border-coral bg-sheet/10 px-4 py-3 text-sm text-sheet">{error}</p>}
+              <button type="submit" disabled={submitting} className="min-h-12 bg-coral px-5 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/90 focus-visible:ring-2 focus-visible:ring-sheet disabled:cursor-not-allowed disabled:opacity-60">{submitting ? "กำลังส่ง…" : "ส่ง Magic Link"}</button>
+            </form>
+          )}
+        </div>
+      </section>
+    </main>
+  );
+}
+
+function CloudStatusBar({ configured, state, error }: { configured: boolean; state: "preview" | "loading" | "synced" | "saving" | "error"; error: string }) {
+  const isError = state === "error";
+  const label = !configured
+    ? "Preview mode · เพิ่ม Supabase environment variables เพื่อเปิด cloud sync"
+    : state === "saving"
+      ? "กำลังบันทึกขึ้น Supabase"
+      : isError
+        ? `Cloud sync มีปัญหา · ${error}`
+        : "ข้อมูลล่าสุดอยู่บน Supabase แล้ว";
+  const Icon = !configured || isError ? CloudOff : Cloud;
+  return (
+    <div className={cn("flex min-h-10 items-center gap-2 border-b px-5 py-2 text-xs sm:px-8 lg:px-10", isError ? "border-coral bg-coral/10 text-ink" : "border-ink/10 bg-sheet text-ink/55")} role={isError ? "alert" : "status"}>
+      <Icon aria-hidden="true" className={cn("size-4 shrink-0", configured && !isError && "text-moss")} />
+      <span className="truncate">{label}</span>
+    </div>
+  );
+}
+
+function Sidebar({ currentView, onNavigate }: { currentView: View; onNavigate: (view: View) => void }) {
+  return (
+    <aside className="hidden min-h-dvh flex-col bg-ink px-5 py-6 text-sheet lg:flex">
+      <div className="flex items-center gap-3 border-b border-sheet/15 pb-6">
+        <div className="grid size-10 place-items-center border border-coral bg-coral text-ink">
+          <Footprints aria-hidden="true" className="size-5" />
+        </div>
+        <div>
+          <p className="font-display text-lg font-semibold">SUB/2</p>
+          <p className="text-xs text-sheet/55">Personal run lab</p>
+        </div>
+      </div>
+
+      <nav className="mt-8 grid gap-2" aria-label="เมนูหลัก">
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const active = item.id === currentView;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => onNavigate(item.id)}
+              className={cn(
+                "flex min-h-11 items-center gap-3 px-3 text-left text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-coral",
+                active ? "bg-sheet text-ink" : "text-sheet/65 hover:bg-sheet/10 hover:text-sheet",
+              )}
+            >
+              <Icon aria-hidden="true" className="size-5" />
+              {item.label}
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="mt-auto border-t border-sheet/15 pt-6">
+        <p className="font-display text-xs font-semibold uppercase text-coral">Race day</p>
+        <p className="mt-2 font-display text-4xl font-semibold tabular-nums">153</p>
+        <p className="text-sm text-sheet/55">วันถึง Bangsaen21</p>
+        <div className="mt-5 h-1.5 bg-sheet/15" aria-label="ความคืบหน้าสู่วันแข่ง">
+          <div className="h-full w-[6%] bg-coral" />
+        </div>
+        <p className="mt-2 text-xs text-sheet/40">20 ธันวาคม 2026</p>
+      </div>
+    </aside>
+  );
+}
+
+function MobileNav({ currentView, onNavigate }: { currentView: View; onNavigate: (view: View) => void }) {
+  return (
+    <nav
+      className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-4 border-t border-sheet/15 bg-ink px-2 pt-2 text-sheet lg:hidden"
+      style={{ paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))" }}
+      aria-label="เมนูมือถือ"
+    >
+      {navItems.map((item) => {
+        const Icon = item.icon;
+        const active = item.id === currentView;
+        return (
+          <button
+            type="button"
+            key={item.id}
+            onClick={() => onNavigate(item.id)}
+            className={cn(
+              "flex min-h-12 flex-col items-center justify-center gap-1 text-xs outline-none focus-visible:ring-2 focus-visible:ring-coral",
+              active ? "text-coral" : "text-sheet/55",
+            )}
+          >
+            <Icon aria-hidden="true" className="size-5" />
+            {item.label}
+          </button>
+        );
+      })}
+    </nav>
+  );
+}
+
+function TodayView({
+  sessions,
+  targets,
+  hyroxDay,
+  setHyroxDay,
+  completedRuns,
+  checkIns,
+  onSaveCheckIn,
+  coachRatings,
+  onSaveCoachRating,
+  onNavigate,
+}: {
+  sessions: Session[];
+  targets: TrainingTargets;
+  hyroxDay: HyroxDay;
+  setHyroxDay: (day: HyroxDay) => void;
+  completedRuns: number;
+  checkIns: Record<string, CheckIn>;
+  onSaveCheckIn: (sessionId: string, value: CheckIn) => Promise<void>;
+  coachRatings: CoachRatingEvent[];
+  onSaveCoachRating: (event: CoachRatingEvent | null, recommendationId: string) => Promise<void>;
+  onNavigate: (view: View) => void;
+}) {
+  const preferenceModel = useMemo(() => getCoachPreferenceModel(coachRatings), [coachRatings]);
+  const coachFeedback = getLocalCoachFeedback(checkIns, sessions, preferenceModel);
+  const currentRating = coachRatings.find((event) => event.recommendationId === coachFeedback.recommendationId)?.rating;
+
+  async function handleCoachRating(rating: CoachRating) {
+    try {
+      if (currentRating === rating) {
+        await onSaveCoachRating(null, coachFeedback.recommendationId);
+        toast.success("ยกเลิก feedback แล้ว");
+        return;
+      }
+      await onSaveCoachRating(
+        { recommendationId: coachFeedback.recommendationId, rating, createdAt: new Date().toISOString() },
+        coachFeedback.recommendationId,
+      );
+      toast.success("ระบบรับ feedback และบันทึก preference แล้ว");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "บันทึก feedback ไม่สำเร็จ");
+    }
+  }
+  return (
+    <div className="paper-grid px-5 py-6 sm:px-8 lg:px-10 lg:py-8">
+      <section className="grid overflow-hidden border border-ink bg-sheet lg:grid-cols-[minmax(0,1.4fr)_minmax(18rem,0.6fr)]">
+        <div className="p-6 sm:p-8 lg:p-10">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="bg-coral px-2.5 py-1 font-display text-xs font-semibold uppercase">เริ่มพรุ่งนี้</span>
+            <span className="font-display text-xs font-semibold uppercase text-ink/50">อังคาร · 21 ก.ค.</span>
+          </div>
+          <h2 className="mt-6 max-w-2xl font-display text-4xl font-semibold text-balance sm:text-5xl lg:text-6xl">
+            30 นาที<br />ที่ไม่ต้องเร็ว
+          </h2>
+          <p className="mt-5 max-w-xl text-base leading-7 text-pretty text-ink/65">
+            งานแรกไม่ใช่พิสูจน์ฟิตเนส แต่คือทำให้ร่างกายจำการวิ่งอีกครั้ง คุมความรู้สึกสบายและจบโดยรู้ว่ายังทำต่อได้
+          </p>
+
+          <div className="mt-8 grid grid-cols-3 gap-px border border-ink/20 bg-ink/20">
+            <Metric label="หัวใจ" value={`${targets.easyHrLow}–${targets.easyHrHigh}`} unit="bpm" icon={HeartPulse} />
+            <Metric label="กำลัง" value={`${targets.easyPowerLow}–${targets.easyPowerHigh}`} unit="watt" icon={Zap} />
+            <Metric label="ความรู้สึก" value="2–3" unit="RPE" icon={Gauge} />
+          </div>
+        </div>
+
+        <div className="flex flex-col justify-between bg-ink p-6 text-sheet sm:p-8">
+          <div>
+            <div className="flex items-center justify-between">
+              <p className="font-display text-xs font-semibold uppercase text-coral">กติกาของวันนี้</p>
+              <span className="font-display text-xs text-sheet/40">01 / 04</span>
+            </div>
+            <ol className="mt-8 grid gap-5 text-sm">
+              <li className="flex gap-3"><span className="text-coral">01</span><span>10 นาทีแรกช้ากว่าที่คิดว่าช้า</span></li>
+              <li className="flex gap-3"><span className="text-coral">02</span><span>พูดเป็นประโยคยาวได้ตลอด</span></li>
+              <li className="flex gap-3"><span className="text-coral">03</span><span>HR เกิน {targets.easyHrHigh + 2} ต่อเนื่อง ให้เดิน 1 นาที</span></li>
+              <li className="flex gap-3"><span className="text-coral">04</span><span>ไม่ดูเพซ ไม่เร่งปิดงาน</span></li>
+            </ol>
+          </div>
+          <CheckInDialog session={sessions[1]} existing={checkIns.tue} onSave={(value) => onSaveCheckIn("tue", value)}>
+            <button type="button" className="mt-10 flex min-h-12 w-full items-center justify-between bg-coral px-4 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/90 focus-visible:ring-2 focus-visible:ring-sheet">
+              เช็กอินหลังวิ่ง
+              <ChevronRight aria-hidden="true" className="size-5" />
+            </button>
+          </CheckInDialog>
+        </div>
+      </section>
+
+      <section className="mt-8 grid gap-8 xl:grid-cols-[minmax(0,1.35fr)_minmax(18rem,0.65fr)]">
+        <div>
+          <div className="flex items-end justify-between gap-4">
+            <div>
+              <p className="font-display text-xs font-semibold uppercase text-ink/45">Return week 01 · adaptive draft</p>
+              <h2 className="mt-1 font-display text-2xl font-semibold text-balance">จังหวะของสัปดาห์</h2>
+            </div>
+            <button type="button" onClick={() => onNavigate("plan")} className="min-h-11 text-sm font-medium underline decoration-ink/30 underline-offset-4 outline-none hover:decoration-ink focus-visible:ring-2 focus-visible:ring-coral">
+              ดูทั้งแผน
+            </button>
+          </div>
+
+          <WeekendPlanner hyroxDay={hyroxDay} onChange={setHyroxDay} checkIns={checkIns} />
+
+          <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20 bg-sheet/70">
+            {sessions.map((session) => (
+              <SessionRow key={session.id} session={session} complete={Boolean(checkIns[session.id])} />
+            ))}
+          </div>
+        </div>
+
+        <aside className="grid content-start gap-4">
+          <div className="border border-ink bg-sheet p-6">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <p className="font-display text-xs font-semibold uppercase text-ink/45">Baseline</p>
+                <p className="mt-2 font-display text-4xl font-semibold tabular-nums">2:21:35</p>
+                <p className="text-sm text-ink/55">Bangsaen21 รอบก่อน</p>
+              </div>
+              <Activity aria-hidden="true" className="size-6 text-coral" />
+            </div>
+            <div className="mt-6 border-t border-ink/15 pt-5">
+              <div className="flex justify-between text-sm"><span>เป้าหมาย</span><strong className="font-display font-semibold tabular-nums">1:59:59</strong></div>
+              <div className="mt-2 flex justify-between text-sm"><span>ช่องว่าง</span><strong className="font-display font-semibold tabular-nums text-coral">−21:36</strong></div>
+            </div>
+          </div>
+
+          <div className="border border-ink/20 bg-moss p-6 text-sheet">
+            <div className="flex items-center gap-2 text-coral">
+              <Sparkles aria-hidden="true" className="size-5" />
+              <p className="font-display text-xs font-semibold uppercase">Local coach · preference learning</p>
+            </div>
+            <h3 className="mt-4 font-display text-xl font-semibold text-balance">{coachFeedback.title}</h3>
+            <p className="mt-2 text-sm leading-6 text-pretty text-sheet/75">{coachFeedback.body}</p>
+            <div className="mt-4 flex flex-wrap gap-2 text-xs">
+              <span className="border border-sheet/20 px-2 py-1 tabular-nums">Confidence {coachFeedback.confidence}%</span>
+              <span className="border border-sheet/20 px-2 py-1">{coachFeedback.preferenceNote}</span>
+            </div>
+            <div className="mt-5 border-t border-sheet/20 pt-4">
+              <p className="text-xs text-sheet/45">ข้อเสนอครั้งถัดไป</p>
+              <p className="mt-1 text-sm font-medium">{coachFeedback.action}</p>
+              <p className="mt-3 text-xs text-coral">{coachFeedback.pace}</p>
+            </div>
+            <div className="mt-5 border-t border-sheet/20 pt-4">
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-xs text-sheet/55">คำแนะนำนี้ตรงแค่ไหน</p>
+                {coachFeedback.safetyLock && <span className="text-xs text-coral">Safety locked</span>}
+              </div>
+              <div className="mt-3 grid grid-cols-3 gap-2" role="group" aria-label="ให้ feedback กับคำแนะนำโค้ช">
+                {([
+                  ["too_easy", "เบาไป"],
+                  ["right", "พอดี"],
+                  ["too_hard", "หนักไป"],
+                ] as const).map(([rating, label]) => (
+                  <button
+                    key={rating}
+                    type="button"
+                    aria-pressed={currentRating === rating}
+                    onClick={() => handleCoachRating(rating)}
+                    className={cn(
+                      "min-h-11 border px-2 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-coral",
+                      currentRating === rating ? "border-coral bg-coral text-ink" : "border-sheet/20 text-sheet/70 hover:border-sheet/45 hover:text-sheet",
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <p className="mt-2 text-xs text-sheet/40" aria-live="polite">{currentRating ? "บันทึกแล้ว · กดซ้ำเพื่อยกเลิกหรือเลือกใหม่" : "Feedback จะปรับเฉพาะ preference ไม่ข้าม Safety Rules"}</p>
+            </div>
+            <p className="mt-5 text-sm text-sheet/60">เก็บข้อมูลแล้ว {completedRuns}/4 runs</p>
+            <div className="mt-3 h-1.5 bg-sheet/20"><div className="h-full bg-coral" style={{ width: `${(completedRuns / 4) * 100}%` }} /></div>
+          </div>
+        </aside>
+      </section>
+    </div>
+  );
+}
+
+function Metric({ label, value, unit, icon: Icon }: { label: string; value: string; unit: string; icon: typeof Activity }) {
+  return (
+    <div className="min-w-0 bg-sheet p-3 sm:p-4">
+      <div className="flex items-center gap-2 text-ink/50">
+        <Icon aria-hidden="true" className="hidden size-4 sm:block" />
+        <span className="text-xs">{label}</span>
+      </div>
+      <p className="mt-2 truncate font-display text-lg font-semibold tabular-nums sm:text-xl">{value}</p>
+      <p className="text-xs text-ink/45">{unit}</p>
+    </div>
+  );
+}
+
+function SessionRow({ session, complete }: { session: Session; complete: boolean }) {
+  const Icon = sessionIcon[session.kind];
+  return (
+    <div className="grid grid-cols-[3.5rem_minmax(0,1fr)_auto] items-center gap-3 py-4 sm:grid-cols-[4.5rem_2.5rem_minmax(0,1fr)_auto] sm:gap-4">
+      <div className="text-center">
+        <p className="text-xs text-ink/45">{session.day}</p>
+        <p className="font-display text-xl font-semibold tabular-nums">{session.date}</p>
+      </div>
+      <div className={cn("hidden size-10 place-items-center sm:grid", session.kind === "hyrox" ? "bg-ink text-sheet" : "border border-ink/20 bg-sheet")}>
+        <Icon aria-hidden="true" className="size-5" />
+      </div>
+      <div className="min-w-0">
+        <p className="truncate text-sm font-semibold">{session.title}</p>
+        <p className="truncate text-sm text-ink/50">{session.detail}</p>
+      </div>
+      <div className={cn("grid size-8 place-items-center rounded-full border", complete ? "border-moss bg-moss text-sheet" : "border-ink/20 text-transparent")} aria-label={complete ? "เช็กอินแล้ว" : "ยังไม่เช็กอิน"}>
+        <Check aria-hidden="true" className="size-4" />
+      </div>
+    </div>
+  );
+}
+
+function getWeekendSuggestion(hyroxDay: HyroxDay, checkIns: Record<string, CheckIn>) {
+  const saturdayCheckIn = checkIns.sat;
+  const needsRecovery = Boolean(saturdayCheckIn?.pain || (saturdayCheckIn && (saturdayCheckIn.rpe >= 9 || saturdayCheckIn.soreness >= 3)));
+
+  if (hyroxDay === "sat") {
+    if (needsRecovery) {
+      return {
+        label: "Recovery override",
+        title: "อาทิตย์ลดเหลือ Recovery",
+        body: saturdayCheckIn?.pain
+          ? "มี pain flag จาก HYROX ระบบจึงพัก Long run และเสนอเดินหรือวิ่งเบาไม่เกิน 20 นาที"
+          : "HYROX หนักกว่าฐานที่ตั้งไว้ ระบบจึงลดอาทิตย์เป็น 20–30 นาที Easy โดยไม่ไล่เพซ",
+      };
+    }
+    return {
+      label: "Back-to-back gate",
+      title: "อาทิตย์เริ่มด้วยการเช็กขา 10 นาที",
+      body: "ถ้าฟอร์มปกติและ RPE ไม่เกิน 3 ค่อยต่อเป็น Easy long 35–45 นาที ถ้าขาหนักให้จบเป็น Recovery",
+    };
+  }
+
+  if (needsRecovery) {
+    return {
+      label: "Load adjustment",
+      title: "ลดโหลด HYROX วันอาทิตย์",
+      body: saturdayCheckIn?.pain
+        ? "Long run มี pain flag ระบบเสนอพักคลาสและประเมินอาการก่อน"
+        : "ขาจาก Long run ยังล้าสูง ให้เข้า class แบบ technique/RPE 7–8 และไม่ไล่ HR peak",
+    };
+  }
+  return {
+    label: "Long-first pattern",
+    title: "เสาร์เก็บ Long ก่อน อาทิตย์ค่อย HYROX",
+    body: "Long easy 35–45 นาทีโดยไม่เร่งท้าย แล้วใช้ check-in หลังวิ่งตัดสินว่าจะทำคลาสเต็มหรือปรับโหลด",
+  };
+}
+
+function WeekendPlanner({ hyroxDay, onChange, checkIns }: { hyroxDay: HyroxDay; onChange: (day: HyroxDay) => void; checkIns: Record<string, CheckIn> }) {
+  const suggestion = getWeekendSuggestion(hyroxDay, checkIns);
+  const options: Array<{ value: HyroxDay; day: string; detail: string }> = [
+    { value: "sat", day: "เสาร์", detail: "16:10 · ตัวเลือกที่ชอบ" },
+    { value: "sun", day: "อาทิตย์", detail: "สลับเมื่อจำเป็น" },
+  ];
+
+  return (
+    <section className="mt-4 grid border border-ink/20 bg-sheet lg:grid-cols-[minmax(0,1fr)_minmax(16rem,0.85fr)]" aria-labelledby="weekend-planner-heading">
+      <fieldset className="grid gap-3 p-4 sm:p-5">
+        <legend id="weekend-planner-heading" className="px-1 font-display text-xs font-semibold uppercase text-ink/45">เลือกวัน HYROX สัปดาห์นี้</legend>
+        <div className="grid gap-2 sm:grid-cols-2">
+          {options.map((option) => {
+            const selected = hyroxDay === option.value;
+            return (
+              <label key={option.value} className={cn("relative flex min-h-16 cursor-pointer items-center justify-between gap-3 border px-4 outline-none", selected ? "border-ink bg-ink text-sheet" : "border-ink/20 bg-paper hover:bg-fog")}>
+                <input
+                  type="radio"
+                  name="hyrox-day"
+                  value={option.value}
+                  checked={selected}
+                  onChange={() => onChange(option.value)}
+                  className="peer sr-only"
+                />
+                <span className="grid gap-0.5">
+                  <strong className="font-display text-base font-semibold">{option.day}</strong>
+                  <span className={cn("text-xs", selected ? "text-sheet/55" : "text-ink/45")}>{option.detail}</span>
+                </span>
+                <span className={cn("grid size-6 place-items-center rounded-full border", selected ? "border-coral bg-coral text-ink" : "border-ink/25 text-transparent", "peer-focus-visible:ring-2 peer-focus-visible:ring-coral")}>
+                  <Check aria-hidden="true" className="size-4" />
+                </span>
+              </label>
+            );
+          })}
+        </div>
+      </fieldset>
+
+      <div className="border-t border-ink/20 bg-fog p-4 sm:p-5 lg:border-l lg:border-t-0" aria-live="polite">
+        <div className="flex items-center gap-2 text-coral">
+          <Sparkles aria-hidden="true" className="size-4" />
+          <p className="font-display text-xs font-semibold uppercase">{suggestion.label}</p>
+        </div>
+        <h3 className="mt-2 font-display text-lg font-semibold text-balance">{suggestion.title}</h3>
+        <p className="mt-1 text-sm leading-6 text-pretty text-ink/60">{suggestion.body}</p>
+      </div>
+    </section>
+  );
+}
+
+function RLRFFramework({ targets }: { targets: TrainingTargets }) {
+  const keyRuns = [
+    {
+      number: "01",
+      day: "อังคาร",
+      title: "Speed / Intervals",
+      detail: "พัฒนา VO₂ และ running economy",
+      target: targets.paces ? `I pace ${formatPace(targets.paces.interval)}/กม.` : "รอผล 5K/10K benchmark",
+    },
+    {
+      number: "02",
+      day: "ศุกร์",
+      title: "Tempo / Threshold",
+      detail: "ยกระดับ pace ที่คุมต่อเนื่องได้",
+      target: targets.paces ? `T pace ${formatPace(targets.paces.threshold)}/กม.` : "รอผล 5K/10K benchmark",
+    },
+    {
+      number: "03",
+      day: "อาทิตย์",
+      title: "Long Run",
+      detail: "สร้าง endurance สำหรับ Half Marathon",
+      target: targets.paces
+        ? `Progressive ${formatPace(targets.paces.easyFast)} → ${formatPace(targets.paces.marathon)}/กม.`
+        : "รอ benchmark + readiness gate",
+    },
+  ];
+
+  return (
+    <section className="mt-10 border border-ink bg-sheet" aria-labelledby="rlrf-framework-heading">
+      <div className="grid border-b border-ink lg:grid-cols-[minmax(0,1.2fr)_minmax(20rem,0.8fr)]">
+        <div className="p-6 sm:p-8">
+          <p className="font-display text-xs font-semibold uppercase text-coral">Run Less, Run Faster · FIRST 3+2</p>
+          <h3 id="rlrf-framework-heading" className="mt-2 font-display text-3xl font-semibold text-balance">ทุก Run ต้องมีหน้าที่ แต่ HYROX ต้องนับเป็นงานหนักด้วย</h3>
+          <p className="mt-3 max-w-2xl text-sm leading-6 text-pretty text-ink/55">ต้นฉบับใช้ 3 Key Runs และ aerobic cross-training 2 วัน ส่วนแผนนี้ใช้หลักเดียวกันแต่ไม่คัดลอกตาราง pace จากหนังสือ—เป้าหมายจะมาจาก benchmark และ Threshold ของคุณ</p>
+        </div>
+        <div className="bg-ink p-6 text-sheet sm:p-8">
+          <p className="font-display text-xs font-semibold uppercase text-coral">Current adaptation · Return phase</p>
+          <ul className="mt-4 grid gap-3 text-sm text-sheet/75">
+            <li className="flex gap-3"><span className="text-coral">01</span><span>Speed และ Tempo สลับกัน ไม่ทำคู่ทุกสัปดาห์</span></li>
+            <li className="flex gap-3"><span className="text-coral">02</span><span>HYROX เสาร์นับเป็น hard stimulus ไม่ใช่ recovery cross-training</span></li>
+            <li className="flex gap-3"><span className="text-coral">03</span><span>Long Run อาทิตย์เป็น conditional ตาม check-in หลัง HYROX</span></li>
+            <li className="flex gap-3"><span className="text-coral">04</span><span>พุธเป็น Recovery optional และไม่ถือเป็น Key Run</span></li>
+          </ul>
+        </div>
+      </div>
+
+      <div className="grid gap-px bg-ink lg:grid-cols-3">
+        {keyRuns.map((run) => (
+          <article key={run.number} className="bg-sheet p-5 sm:p-6">
+            <div className="flex items-center justify-between gap-3">
+              <span className="font-display text-2xl font-semibold tabular-nums">{run.number}</span>
+              <span className="border border-ink/20 px-2 py-1 text-xs">{run.day}</span>
+            </div>
+            <h4 className="mt-5 font-display text-xl font-semibold text-balance">{run.title}</h4>
+            <p className="mt-1 text-sm text-pretty text-ink/50">{run.detail}</p>
+            <p className="mt-5 border-t border-ink/15 pt-4 text-xs font-medium tabular-nums text-coral">{run.target}</p>
+          </article>
+        ))}
+      </div>
+
+      <div className="grid gap-4 bg-fog p-5 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center sm:p-6">
+        <div><p className="font-display text-sm font-semibold">ปลดล็อก RLRF block ใน Phase 03</p><p className="mt-1 text-sm text-pretty text-ink/50">ต้องวิ่งสม่ำเสมอ ไม่มี pain trend และมี benchmark ก่อน ระบบจึงจะใส่ pace ให้ Key Runs</p></div>
+        <span className="w-fit bg-coral px-3 py-2 font-display text-xs font-semibold uppercase">RLRF-inspired · HYROX aware</span>
+      </div>
+    </section>
+  );
+}
+
+function PlanView({ sessions, targets, hyroxDay, setHyroxDay, checkIns, onSaveCheckIn }: { sessions: Session[]; targets: TrainingTargets; hyroxDay: HyroxDay; setHyroxDay: (day: HyroxDay) => void; checkIns: Record<string, CheckIn>; onSaveCheckIn: (sessionId: string, value: CheckIn) => Promise<void> }) {
+  const phases = [
+    { number: "01", date: "20 ก.ค.–16 ส.ค.", title: "Return to run", detail: "สร้างความสม่ำเสมอ 3 วันวิ่ง โดยไม่เจ็บ", active: true },
+    { number: "02", date: "17 ส.ค.–13 ก.ย.", title: "Aerobic base", detail: "ขยับ long run สู่ 75–90 นาที และเตรียมรับ Key Run โดยไม่เพิ่มวันหนัก", active: false },
+    { number: "03", date: "14 ก.ย.–18 ต.ค.", title: "RLRF · speed / tempo rotation", detail: "สลับ Key Run 1 และ 2 รายสัปดาห์ เพราะ HYROX นับเป็น hard stimulus", active: false },
+    { number: "04", date: "19–25 ต.ค.", title: "Saucony test week", detail: "ลดโหลดและใช้ 10.6K เป็น benchmark ไม่ใช่ A Race", active: false },
+    { number: "05", date: "26 ต.ค.–22 พ.ย.", title: "Half marathon specific", detail: "Long run, HM effort และความทนทานช่วงท้าย", active: false },
+    { number: "06", date: "23–28 พ.ย.", title: "Race B taper", detail: "ลดความล้าและใช้ ATM เป็น dress rehearsal", active: false },
+    { number: "07", date: "29 พ.ย.–6 ธ.ค.", title: "Absorb & recover", detail: "ฟื้นจาก Race B โดยรักษาความถี่แต่ลดโหลด", active: false },
+    { number: "08", date: "7–20 ธ.ค.", title: "Bangsaen sharpen + taper", detail: "จำลอง effort เนินสั้น ๆ แล้วเข้าสู่ Race A อย่างสด", active: false },
+  ];
+
+  return (
+    <div className="px-5 py-6 sm:px-8 lg:px-10 lg:py-8">
+      <div className="max-w-6xl">
+        <div className="grid gap-6 border-b border-ink pb-8 lg:grid-cols-[minmax(0,1fr)_22rem] lg:items-end">
+          <div>
+            <p className="font-display text-xs font-semibold uppercase text-coral">22 weeks · one target</p>
+            <h2 className="mt-3 max-w-3xl font-display text-4xl font-semibold text-balance sm:text-5xl">ไม่ซ้อม Sub‑2 ตั้งแต่วันแรก แต่สร้างคนที่วิ่ง Sub‑2 ได้</h2>
+          </div>
+          <p className="text-base leading-7 text-pretty text-ink/60">แผนจะปลดล็อกทีละช่วงจากข้อมูลจริง ทุกปลายสัปดาห์ระบบจะเสนอว่าจะเพิ่ม คง หรือลดโหลด</p>
+        </div>
+
+        <div className="grid divide-y divide-ink/20 border-b border-ink/20">
+          {phases.map((phase) => (
+            <div key={phase.number} className={cn("grid gap-4 py-6 sm:grid-cols-[4rem_10rem_minmax(0,1fr)_auto] sm:items-center", !phase.active && "text-ink/45")}>
+              <span className="font-display text-2xl font-semibold tabular-nums">{phase.number}</span>
+              <span className="text-sm">{phase.date}</span>
+              <div>
+                <p className="font-display text-xl font-semibold">{phase.title}</p>
+                <p className="mt-1 text-sm text-pretty">{phase.detail}</p>
+              </div>
+              <span className={cn("w-fit px-2.5 py-1 text-xs font-medium", phase.active ? "bg-coral text-ink" : "border border-ink/20")}>
+                {phase.active ? "กำลังฝึก" : "ล็อกอยู่"}
+              </span>
+            </div>
+          ))}
+        </div>
+
+        <RLRFFramework targets={targets} />
+
+        <section className="mt-10" aria-labelledby="race-ladder-heading">
+          <div className="flex items-end justify-between gap-4">
+            <div><p className="font-display text-xs font-semibold uppercase text-coral">Race ladder</p><h3 id="race-ladder-heading" className="mt-1 font-display text-2xl font-semibold">สามสนาม สามหน้าที่</h3></div>
+            <p className="hidden text-sm text-ink/50 sm:block">จาก benchmark → rehearsal → goal</p>
+          </div>
+          <div className="mt-4 grid gap-px border border-ink bg-ink lg:grid-cols-3">
+            {races.map((race) => (
+              <article key={race.name} className="bg-sheet p-5 sm:p-6">
+                <div className="flex items-start justify-between gap-3"><span className="bg-coral px-2 py-1 font-display text-xs font-semibold uppercase">{race.role}</span><span className="font-display text-sm font-semibold tabular-nums">อีก {race.days} วัน</span></div>
+                <p className="mt-6 text-sm text-ink/50">{race.date} · {race.distance}</p>
+                <h4 className="mt-1 font-display text-xl font-semibold text-balance">{race.name}</h4>
+                <p className="mt-3 text-sm text-pretty text-ink/60">{race.purpose}</p>
+              </article>
+            ))}
+          </div>
+        </section>
+
+        <div className="mt-10">
+          <div className="flex items-end justify-between gap-4">
+            <div><p className="font-display text-xs font-semibold uppercase text-ink/45">20–26 กรกฎาคม</p><h3 className="mt-1 font-display text-2xl font-semibold">สัปดาห์นี้</h3></div>
+            <p className="text-sm text-ink/55">Run 125–135 นาที · HYROX 1 ครั้ง</p>
+          </div>
+          <WeekendPlanner hyroxDay={hyroxDay} onChange={setHyroxDay} checkIns={checkIns} />
+          <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20">
+            {sessions.map((session) => (
+              <div key={session.id} className="flex items-center gap-3">
+                <div className="min-w-0 flex-1"><SessionRow session={session} complete={Boolean(checkIns[session.id])} /></div>
+                {(session.kind === "easy" || session.kind === "long" || session.kind === "hyrox") && (
+                  <CheckInDialog session={session} existing={checkIns[session.id]} onSave={(value) => onSaveCheckIn(session.id, value)}>
+                    <button type="button" className="grid size-11 shrink-0 place-items-center border border-ink/20 bg-sheet outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral" aria-label={`เช็กอิน ${session.title}`}>
+                      <Plus aria-hidden="true" className="size-5" />
+                    </button>
+                  </CheckInDialog>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function UploadView({ uploads, onUpload, cloudEnabled }: { uploads: UploadRecord[]; onUpload: (files: File[]) => Promise<void>; cloudEnabled: boolean }) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [dragging, setDragging] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [error, setError] = useState("");
+
+  async function handleFiles(files: FileList | null) {
+    if (!files?.length) return;
+    const accepted = Array.from(files).filter((file) => /\.(fit|gpx|tcx)$/i.test(file.name));
+    if (!accepted.length) {
+      setError("รองรับเฉพาะไฟล์ FIT, GPX และ TCX");
+      return;
+    }
+    setUploading(true);
+    setError("");
+    try {
+      await onUpload(accepted);
+      toast.success(cloudEnabled ? `อัปโหลดขึ้น private storage แล้ว ${accepted.length} ไฟล์` : `รับไฟล์ใน Preview แล้ว ${accepted.length} ไฟล์`);
+      if (inputRef.current) inputRef.current.value = "";
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : "อัปโหลดไฟล์ไม่สำเร็จ");
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  return (
+    <div className="px-5 py-6 sm:px-8 lg:px-10 lg:py-8">
+      <div className="mx-auto max-w-5xl">
+        <section className="grid border border-ink bg-sheet lg:grid-cols-[minmax(0,1fr)_19rem]">
+          <div
+            className={cn("grid min-h-80 place-items-center p-6 text-center outline-none sm:p-10", dragging && "bg-fog")}
+            onDragEnter={(event) => { event.preventDefault(); setDragging(true); }}
+            onDragOver={(event) => event.preventDefault()}
+            onDragLeave={() => setDragging(false)}
+            onDrop={(event) => { event.preventDefault(); setDragging(false); void handleFiles(event.dataTransfer.files); }}
+            aria-busy={uploading}
+          >
+            <div className="max-w-xl">
+              <div className="mx-auto grid size-16 place-items-center bg-coral"><FileUp aria-hidden="true" className="size-7" /></div>
+              <h2 className="mt-6 font-display text-3xl font-semibold text-balance">มีไฟล์เมื่อไร ค่อยโยนไว้ตรงนี้</h2>
+              <p className="mt-3 text-base leading-7 text-pretty text-ink/60">ไม่มีไฟล์ก็ใช้ตารางและ check‑in ได้ตามปกติ เมื่อมี FIT ระบบจะเก็บต้นฉบับใน private bucket เพื่อใช้วิเคราะห์ภายหลัง</p>
+              <input ref={inputRef} className="sr-only" type="file" accept=".fit,.gpx,.tcx" multiple onChange={(event) => void handleFiles(event.target.files)} />
+              <button type="button" disabled={uploading} onClick={() => inputRef.current?.click()} className="mt-7 min-h-12 bg-ink px-6 font-display text-sm font-semibold text-sheet outline-none hover:bg-moss focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-60">
+                {uploading ? "กำลังอัปโหลด…" : "เลือกไฟล์จากเครื่อง"}
+              </button>
+              <p className="mt-3 text-xs text-ink/40">FIT · GPX · TCX</p>
+              {error && <p role="alert" className="mt-4 border-l-4 border-coral bg-coral/10 px-4 py-3 text-left text-sm text-ink">{error}</p>}
+            </div>
+          </div>
+          <div className="border-t border-ink bg-ink p-6 text-sheet lg:border-l lg:border-t-0">
+            <p className="font-display text-xs font-semibold uppercase text-coral">ไม่ต้องมีไฟล์ก็เก็บได้</p>
+            <ul className="mt-6 grid gap-5 text-sm text-sheet/75">
+              <li className="flex gap-3"><Check aria-hidden="true" className="size-5 shrink-0 text-coral" /><span>ทำตามตารางหรือไม่</span></li>
+              <li className="flex gap-3"><Check aria-hidden="true" className="size-5 shrink-0 text-coral" /><span>RPE และอาการล้า</span></li>
+              <li className="flex gap-3"><Check aria-hidden="true" className="size-5 shrink-0 text-coral" /><span>ชั่วโมงนอน</span></li>
+              <li className="flex gap-3"><Check aria-hidden="true" className="size-5 shrink-0 text-coral" /><span>สัญญาณเจ็บ</span></li>
+            </ul>
+          </div>
+        </section>
+
+        <section className="mt-10">
+          <div className="flex items-end justify-between gap-4"><div><p className="font-display text-xs font-semibold uppercase text-ink/45">Private activity storage</p><h2 className="mt-1 font-display text-2xl font-semibold">ไฟล์ล่าสุด</h2></div><span className="text-sm text-ink/50">{uploads.length} ไฟล์</span></div>
+          {uploads.length === 0 ? (
+            <div className="mt-4 border-y border-ink/20 py-10 text-center">
+              <p className="font-medium">ยังไม่มีไฟล์กิจกรรม</p>
+              <p className="mt-1 text-sm text-ink/50">เริ่มจากตารางซ้อมก่อนได้ แล้วกลับมาเมื่อพร้อม</p>
+              <button type="button" onClick={() => inputRef.current?.click()} className="mt-5 min-h-11 text-sm font-medium underline decoration-ink/30 underline-offset-4 outline-none hover:decoration-ink focus-visible:ring-2 focus-visible:ring-coral">อัปโหลดไฟล์แรก</button>
+            </div>
+          ) : (
+            <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20">
+              {uploads.map((file, index) => (
+                <div key={`${file.name}-${file.uploadedAt}-${index}`} className="grid grid-cols-[2.5rem_minmax(0,1fr)_auto] items-center gap-4 py-4">
+                  <div className="grid size-10 place-items-center border border-ink/20 bg-sheet"><Activity aria-hidden="true" className="size-5" /></div>
+                  <div className="min-w-0"><p className="truncate text-sm font-medium">{file.name}</p><p className="text-xs text-ink/45">{(file.size / 1024).toFixed(0)} KB</p></div>
+                  <span className="bg-moss px-2 py-1 text-xs text-sheet">{file.status === "ready" ? "พร้อมวิเคราะห์" : "เก็บบน Cloud แล้ว"}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
+
+function ProfileView({ metrics, onSaveThreshold, onSaveBenchmark, targets }: { metrics: AthleteMetrics; onSaveThreshold: (metrics: AthleteMetrics) => Promise<void>; onSaveBenchmark: (metrics: AthleteMetrics) => Promise<void>; targets: TrainingTargets }) {
+  const measuredDate = new Date(`${metrics.measuredAt}T00:00:00`);
+  const daysOld = Number.isNaN(measuredDate.getTime()) ? 0 : Math.max(0, Math.floor((Date.now() - measuredDate.getTime()) / 86400000));
+  const freshnessLabel = daysOld <= 42 ? "ยังใช้เป็น baseline ได้" : "ควรทบทวนหรือทดสอบใหม่";
+  const formattedMeasuredDate = Number.isNaN(measuredDate.getTime())
+    ? metrics.measuredAt
+    : new Intl.DateTimeFormat("th-TH-u-ca-gregory", { day: "numeric", month: "short", year: "numeric" }).format(measuredDate);
+  const wattsPerKg = metrics.weightKg > 0 ? metrics.ltPower / metrics.weightKg : 0;
+  const facts = [
+    ["อายุ", "31 ปี"], ["เพศ", "ชาย"], ["ส่วนสูง / น้ำหนัก", `176 ซม. / ${metrics.weightKg} กก.`], ["VO₂Max", `${metrics.vo2Max}`],
+    ["HRmax", `${metrics.hrMax} bpm`], ["LTHR", `${metrics.ltHr} bpm`], ["LT Pace", `${formatPace(metrics.ltPaceSeconds)} /กม.`], ["LT Power", `${metrics.ltPower} W · ${wattsPerKg.toFixed(2)} W/kg`], ["อุปกรณ์", "Forerunner 965 + HRM 600"],
+    ["ข้อจำกัด", "งานหนัก 2–3 วัน/สัปดาห์"],
+  ];
+  return (
+    <div className="px-5 py-6 sm:px-8 lg:px-10 lg:py-8">
+      <div className="max-w-5xl">
+        <section className="grid gap-px border border-ink bg-ink sm:grid-cols-2 lg:grid-cols-4">
+          {facts.map(([label, value]) => <div key={label} className="bg-sheet p-5"><p className="text-xs text-ink/45">{label}</p><p className="mt-2 font-display text-lg font-semibold tabular-nums">{value}</p></div>)}
+        </section>
+        <section className="mt-8" aria-labelledby="profile-races-heading">
+          <div><p className="font-display text-xs font-semibold uppercase text-coral">2026 race calendar</p><h2 id="profile-races-heading" className="mt-1 font-display text-2xl font-semibold">สนามระหว่างทาง</h2></div>
+          <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20">
+            {races.map((race, index) => (
+              <div key={race.name} className="grid gap-3 py-5 sm:grid-cols-[6rem_9rem_minmax(0,1fr)_auto] sm:items-center">
+                <span className="font-display text-xl font-semibold tabular-nums">{String(index + 1).padStart(2, "0")}</span>
+                <div><p className="text-sm font-medium">{race.date}</p><p className="text-xs text-ink/45">{race.distance}</p></div>
+                <div><p className="font-display text-lg font-semibold">{race.name}</p><p className="text-sm text-ink/50">{race.purpose}</p></div>
+                <span className={cn("w-fit px-2.5 py-1 text-xs font-medium", race.role === "Race A" ? "bg-coral text-ink" : "border border-ink/20")}>{race.role}</span>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <section className="mt-8 grid gap-6 lg:grid-cols-2">
+          <div className="border border-ink bg-sheet p-6 sm:p-8">
+            <p className="font-display text-xs font-semibold uppercase text-coral">Primary goal</p>
+            <h2 className="mt-3 font-display text-3xl font-semibold">Bangsaen21 Sub‑2</h2>
+            <p className="mt-2 text-sm text-ink/55">20 ธันวาคม 2026 · A Race</p>
+            <div className="mt-8 flex items-end justify-between border-t border-ink/15 pt-5"><span className="text-sm">เป้าหมายเวลา</span><strong className="font-display text-3xl font-semibold tabular-nums">1:59:59</strong></div>
+          </div>
+          <div className="border border-ink/20 bg-moss p-6 text-sheet sm:p-8">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <p className="font-display text-xs font-semibold uppercase text-coral">Data freshness</p>
+                <h2 className="mt-3 font-display text-2xl font-semibold text-balance">Threshold ล่าสุด {formattedMeasuredDate}</h2>
+              </div>
+              <span className="shrink-0 border border-sheet/20 px-2 py-1 text-xs tabular-nums text-sheet/70">{daysOld} วัน</span>
+            </div>
+            <p className="mt-3 text-sm leading-6 text-pretty text-sheet/65">{freshnessLabel} · แหล่งข้อมูล {metrics.source}</p>
+            <div className="mt-5 grid grid-cols-2 gap-px bg-sheet/20 text-sm">
+              <div className="bg-moss p-3"><span className="block text-xs text-sheet/45">Easy HR</span><strong className="mt-1 block font-display tabular-nums">{targets.easyHrLow}–{targets.easyHrHigh}</strong></div>
+              <div className="bg-moss p-3"><span className="block text-xs text-sheet/45">Easy power</span><strong className="mt-1 block font-display tabular-nums">{targets.easyPowerLow}–{targets.easyPowerHigh} W</strong></div>
+              <div className="col-span-2 bg-moss p-3"><span className="block text-xs text-sheet/45">LT reference</span><strong className="mt-1 block font-display tabular-nums">{formatPace(metrics.ltPaceSeconds)}/กม. · {metrics.ltHr} bpm · {metrics.ltPower} W</strong></div>
+            </div>
+            <ThresholdDialog metrics={metrics} onSave={onSaveThreshold}>
+              <button type="button" className="mt-6 min-h-12 w-full bg-coral px-4 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/90 focus-visible:ring-2 focus-visible:ring-sheet">อัปเดต Threshold</button>
+            </ThresholdDialog>
+          </div>
+        </section>
+
+        <section className="mt-6 grid border border-ink bg-sheet lg:grid-cols-[minmax(0,0.72fr)_minmax(0,1.28fr)]" aria-labelledby="vdot-heading">
+          <div className="border-b border-ink p-6 sm:p-8 lg:border-b-0 lg:border-r">
+            <p className="font-display text-xs font-semibold uppercase text-coral">Performance layer</p>
+            <h2 id="vdot-heading" className="mt-2 font-display text-3xl font-semibold text-balance">VDOT-style training pace</h2>
+            <p className="mt-3 text-sm leading-6 text-pretty text-ink/55">คำนวณจากผลแข่งหรือ time trial ล่าสุด แยกจาก Garmin VO₂Max และ Threshold เพื่อไม่ให้เพซซ้อมคลาดเคลื่อน</p>
+            <BenchmarkDialog metrics={metrics} onSave={onSaveBenchmark}>
+              <button type="button" className="mt-6 min-h-12 bg-ink px-5 font-display text-sm font-semibold text-sheet outline-none hover:bg-moss focus-visible:ring-2 focus-visible:ring-coral">{targets.vdot ? "แก้ไข benchmark" : "เพิ่ม benchmark"}</button>
+            </BenchmarkDialog>
+          </div>
+          {targets.vdot && targets.paces ? (
+            <div className="p-6 sm:p-8">
+              <div className="flex flex-wrap items-end justify-between gap-3 border-b border-ink/15 pb-5">
+                <div><p className="text-xs text-ink/45">VDOT-style</p><strong className="font-display text-5xl font-semibold tabular-nums">{targets.vdot.toFixed(1)}</strong></div>
+                <p className="text-right text-xs text-ink/45">{metrics.benchmarkDistanceKm} กม. · {formatDuration(metrics.benchmarkTimeSeconds)}<br />{metrics.benchmarkDate || "ไม่ระบุวันที่"}</p>
+              </div>
+              <div className="mt-5 grid grid-cols-2 gap-px border border-ink/20 bg-ink/20 sm:grid-cols-4">
+                <PaceTarget label="Easy" value={`${formatPace(targets.paces.easySlow)}–${formatPace(targets.paces.easyFast)}`} />
+                <PaceTarget label="Marathon" value={formatPace(targets.paces.marathon)} />
+                <PaceTarget label="Threshold" value={formatPace(targets.paces.threshold)} />
+                <PaceTarget label="Interval" value={formatPace(targets.paces.interval)} />
+              </div>
+            </div>
+          ) : (
+            <div className="grid min-h-64 place-items-center p-6 text-center sm:p-8">
+              <div className="max-w-md"><Gauge aria-hidden="true" className="mx-auto size-8 text-coral" /><p className="mt-4 font-display text-xl font-semibold">ยังไม่เดา pace จาก VO₂Max</p><p className="mt-2 text-sm leading-6 text-pretty text-ink/50">เพิ่มผล 5K, 10K หรือ Half Marathon ล่าสุด แล้วระบบจะสร้าง pace target ที่เปลี่ยนตาม performance จริง</p></div>
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
+
+function PaceTarget({ label, value }: { label: string; value: string }) {
+  return <div className="bg-sheet p-4"><p className="text-xs text-ink/45">{label}</p><p className="mt-2 font-display text-lg font-semibold tabular-nums">{value}</p><p className="text-xs text-ink/40">นาที/กม.</p></div>;
+}
+
+const dialogInputClass = "min-h-12 border border-ink/25 bg-transparent px-3 text-base tabular-nums outline-none focus:border-ink focus:ring-2 focus:ring-coral";
+
+function ThresholdDialog({ metrics, onSave, children }: { metrics: AthleteMetrics; onSave: (metrics: AthleteMetrics) => Promise<void>; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const [measuredAt, setMeasuredAt] = useState(metrics.measuredAt);
+  const [source, setSource] = useState(metrics.source);
+  const [vo2Max, setVo2Max] = useState(String(metrics.vo2Max));
+  const [hrMax, setHrMax] = useState(String(metrics.hrMax));
+  const [ltHr, setLtHr] = useState(String(metrics.ltHr));
+  const [ltPace, setLtPace] = useState(formatPace(metrics.ltPaceSeconds));
+  const [ltPower, setLtPower] = useState(String(metrics.ltPower));
+  const [weightKg, setWeightKg] = useState(String(metrics.weightKg));
+  const [vt1Hr, setVt1Hr] = useState(metrics.vt1Hr ? String(metrics.vt1Hr) : "");
+  const [vt1Pace, setVt1Pace] = useState(metrics.vt1PaceSeconds ? formatPace(metrics.vt1PaceSeconds) : "");
+  const [vt2Hr, setVt2Hr] = useState(metrics.vt2Hr ? String(metrics.vt2Hr) : "");
+  const [vt2Pace, setVt2Pace] = useState(metrics.vt2PaceSeconds ? formatPace(metrics.vt2PaceSeconds) : "");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  function resetDraft() {
+    setMeasuredAt(metrics.measuredAt);
+    setSource(metrics.source);
+    setVo2Max(String(metrics.vo2Max));
+    setHrMax(String(metrics.hrMax));
+    setLtHr(String(metrics.ltHr));
+    setLtPace(formatPace(metrics.ltPaceSeconds));
+    setLtPower(String(metrics.ltPower));
+    setWeightKg(String(metrics.weightKg));
+    setVt1Hr(metrics.vt1Hr ? String(metrics.vt1Hr) : "");
+    setVt1Pace(metrics.vt1PaceSeconds ? formatPace(metrics.vt1PaceSeconds) : "");
+    setVt2Hr(metrics.vt2Hr ? String(metrics.vt2Hr) : "");
+    setVt2Pace(metrics.vt2PaceSeconds ? formatPace(metrics.vt2PaceSeconds) : "");
+    setError("");
+  }
+
+  async function handleSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    const parsedVo2 = Number(vo2Max);
+    const parsedHrMax = Number(hrMax);
+    const parsedLtHr = Number(ltHr);
+    const parsedLtPace = parsePace(ltPace);
+    const parsedPower = Number(ltPower);
+    const parsedWeight = Number(weightKg);
+    const parsedVt1Hr = vt1Hr.trim() ? Number(vt1Hr) : undefined;
+    const parsedVt2Hr = vt2Hr.trim() ? Number(vt2Hr) : undefined;
+    const parsedVt1Pace = vt1Pace.trim() ? parsePace(vt1Pace) : undefined;
+    const parsedVt2Pace = vt2Pace.trim() ? parsePace(vt2Pace) : undefined;
+    if (!measuredAt || parsedVo2 < 10 || parsedVo2 > 100 || parsedHrMax < 100 || parsedHrMax > 240 || parsedLtHr < 100 || parsedLtHr > parsedHrMax || !parsedLtPace || parsedPower <= 0 || parsedWeight <= 0 || (parsedVt1Hr !== undefined && (parsedVt1Hr < 80 || parsedVt1Hr > parsedHrMax)) || (parsedVt2Hr !== undefined && (parsedVt2Hr < 80 || parsedVt2Hr > parsedHrMax)) || (vt1Pace.trim() && !parsedVt1Pace) || (vt2Pace.trim() && !parsedVt2Pace)) {
+      setError("ตรวจรูปแบบและช่วงของข้อมูลอีกครั้ง โดยกรอก pace เป็น นาที:วินาที เช่น 5:53");
+      return;
+    }
+    const nextMetrics: AthleteMetrics = {
+      ...metrics,
+      measuredAt,
+      source,
+      vo2Max: parsedVo2,
+      hrMax: parsedHrMax,
+      ltHr: parsedLtHr,
+      ltPaceSeconds: parsedLtPace,
+      ltPower: parsedPower,
+      weightKg: parsedWeight,
+      vt1Hr: parsedVt1Hr,
+      vt1PaceSeconds: parsedVt1Pace || undefined,
+      vt2Hr: parsedVt2Hr,
+      vt2PaceSeconds: parsedVt2Pace || undefined,
+    };
+    setSaving(true);
+    try {
+      await onSave(nextMetrics);
+      setError("");
+      setOpen(false);
+      toast.success("บันทึก Threshold ขึ้น cloud และคำนวณ target ใหม่แล้ว");
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : "บันทึก Threshold ไม่สำเร็จ");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Dialog.Root open={open} onOpenChange={(nextOpen) => { if (nextOpen) resetDraft(); setOpen(nextOpen); }}>
+      <Dialog.Trigger asChild>{children}</Dialog.Trigger>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/70" />
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 max-h-[90dvh] w-[calc(100%-2rem)] max-w-2xl -translate-x-1/2 -translate-y-1/2 overflow-y-auto border border-ink bg-sheet p-6 shadow-xl outline-none sm:p-8">
+          <div className="flex items-start justify-between gap-4">
+            <div><Dialog.Description className="font-display text-xs font-semibold uppercase text-coral">Source of truth</Dialog.Description><Dialog.Title className="mt-1 font-display text-2xl font-semibold text-balance">อัปเดต Physiology & Threshold</Dialog.Title></div>
+            <Dialog.Close className="grid size-11 shrink-0 place-items-center border border-ink/20 outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral" aria-label="ปิด"><X aria-hidden="true" className="size-5" /></Dialog.Close>
+          </div>
+          <p className="mt-3 text-sm leading-6 text-pretty text-ink/55">ค่าที่บันทึกจะคำนวณ HR/Power target และตารางสัปดาห์นี้ใหม่ทันที หากมี CPET ใส่ VT1/VT2 เพิ่มได้ด้านล่าง</p>
+          <form onSubmit={handleSubmit} className="mt-7 grid gap-5">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="grid gap-2 text-sm font-medium">วันที่วัด<input type="date" required value={measuredAt} onChange={(event) => setMeasuredAt(event.target.value)} className={dialogInputClass} /></label>
+              <label className="grid gap-2 text-sm font-medium">แหล่งข้อมูล<select value={source} onChange={(event) => setSource(event.target.value)} className={dialogInputClass}><option>Garmin Threshold</option><option>CPET</option><option>Field test</option><option>Race estimate</option></select></label>
+              <label className="grid gap-2 text-sm font-medium">VO₂Max<input type="number" min="10" max="100" step="0.1" value={vo2Max} onChange={(event) => setVo2Max(event.target.value)} className={dialogInputClass} /></label>
+              <label className="grid gap-2 text-sm font-medium">HRmax (bpm)<input type="number" min="100" max="240" value={hrMax} onChange={(event) => setHrMax(event.target.value)} className={dialogInputClass} /></label>
+              <label className="grid gap-2 text-sm font-medium">LTHR (bpm)<input type="number" min="100" max="240" value={ltHr} onChange={(event) => setLtHr(event.target.value)} className={dialogInputClass} /></label>
+              <label className="grid gap-2 text-sm font-medium">LT pace (นาที/กม.)<input type="text" inputMode="numeric" value={ltPace} onChange={(event) => setLtPace(event.target.value)} className={dialogInputClass} placeholder="5:53" /></label>
+              <label className="grid gap-2 text-sm font-medium">LT power (W)<input type="number" min="1" value={ltPower} onChange={(event) => setLtPower(event.target.value)} className={dialogInputClass} /></label>
+              <label className="grid gap-2 text-sm font-medium">น้ำหนัก (กก.)<input type="number" min="1" step="0.1" value={weightKg} onChange={(event) => setWeightKg(event.target.value)} className={dialogInputClass} /></label>
+            </div>
+            <details className="border border-ink/20 bg-fog p-4">
+              <summary className="min-h-11 cursor-pointer font-display text-sm font-semibold">ค่าจาก CPET · VT1 / VT2 (ไม่บังคับ)</summary>
+              <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                <label className="grid gap-2 text-sm font-medium">VT1 HR<input type="number" min="80" max="240" value={vt1Hr} onChange={(event) => setVt1Hr(event.target.value)} className={dialogInputClass} placeholder="เช่น 165" /></label>
+                <label className="grid gap-2 text-sm font-medium">VT1 pace<input type="text" inputMode="numeric" value={vt1Pace} onChange={(event) => setVt1Pace(event.target.value)} className={dialogInputClass} placeholder="เช่น 6:40" /></label>
+                <label className="grid gap-2 text-sm font-medium">VT2 HR<input type="number" min="80" max="240" value={vt2Hr} onChange={(event) => setVt2Hr(event.target.value)} className={dialogInputClass} placeholder="เช่น 192" /></label>
+                <label className="grid gap-2 text-sm font-medium">VT2 pace<input type="text" inputMode="numeric" value={vt2Pace} onChange={(event) => setVt2Pace(event.target.value)} className={dialogInputClass} placeholder="เช่น 5:53" /></label>
+              </div>
+            </details>
+            {error && <p role="alert" className="border-l-4 border-coral bg-coral/10 px-4 py-3 text-sm text-ink">{error}</p>}
+            <button type="submit" disabled={saving} className="min-h-12 bg-ink px-5 font-display text-sm font-semibold text-sheet outline-none hover:bg-moss focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-60">{saving ? "กำลังบันทึก…" : "บันทึกและคำนวณใหม่"}</button>
+          </form>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+function BenchmarkDialog({ metrics, onSave, children }: { metrics: AthleteMetrics; onSave: (metrics: AthleteMetrics) => Promise<void>; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const [distance, setDistance] = useState(metrics.benchmarkDistanceKm ? String(metrics.benchmarkDistanceKm) : "10");
+  const [time, setTime] = useState(formatDuration(metrics.benchmarkTimeSeconds));
+  const [date, setDate] = useState(metrics.benchmarkDate || "");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const parsedDistance = Number(distance);
+  const parsedTime = parseDuration(time);
+  const previewVdot = calculateVdot(parsedDistance, parsedTime || undefined);
+
+  function resetDraft() {
+    setDistance(metrics.benchmarkDistanceKm ? String(metrics.benchmarkDistanceKm) : "10");
+    setTime(formatDuration(metrics.benchmarkTimeSeconds));
+    setDate(metrics.benchmarkDate || "");
+    setError("");
+  }
+
+  async function handleSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    if (!parsedDistance || parsedDistance <= 0 || parsedDistance > 100 || !parsedTime || !previewVdot || previewVdot < 10 || previewVdot > 100) {
+      setError("กรอกระยะและเวลาให้ถูกต้อง เช่น 10 กม. ในเวลา 59:30");
+      return;
+    }
+    setSaving(true);
+    try {
+      await onSave({ ...metrics, benchmarkDistanceKm: parsedDistance, benchmarkTimeSeconds: parsedTime, benchmarkDate: date || undefined });
+      setError("");
+      setOpen(false);
+      toast.success("บันทึก benchmark และสร้าง VDOT-style training pace ใหม่แล้ว");
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : "บันทึก benchmark ไม่สำเร็จ");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function clearBenchmark() {
+    setSaving(true);
+    try {
+      await onSave({ ...metrics, benchmarkDistanceKm: undefined, benchmarkTimeSeconds: undefined, benchmarkDate: undefined });
+      setTime("");
+      setDate("");
+      setOpen(false);
+      toast.success("ลบ benchmark แล้ว");
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : "ลบ benchmark ไม่สำเร็จ");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Dialog.Root open={open} onOpenChange={(nextOpen) => { if (nextOpen) resetDraft(); setOpen(nextOpen); }}>
+      <Dialog.Trigger asChild>{children}</Dialog.Trigger>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/70" />
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 overflow-y-auto border border-ink bg-sheet p-6 shadow-xl outline-none sm:p-8">
+          <div className="flex items-start justify-between gap-4">
+            <div><Dialog.Description className="font-display text-xs font-semibold uppercase text-coral">Performance input</Dialog.Description><Dialog.Title className="mt-1 font-display text-2xl font-semibold text-balance">เพิ่มผลแข่งหรือ Time trial</Dialog.Title></div>
+            <Dialog.Close className="grid size-11 shrink-0 place-items-center border border-ink/20 outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral" aria-label="ปิด"><X aria-hidden="true" className="size-5" /></Dialog.Close>
+          </div>
+          <p className="mt-3 text-sm leading-6 text-pretty text-ink/55">ใช้ effort ที่ทำเต็มความสามารถและเป็นข้อมูลล่าสุด เช่น 5K, 10K หรือ Half Marathon ไม่ใช้ Garmin VO₂Max แทนผลเวลา</p>
+          <form onSubmit={handleSubmit} className="mt-7 grid gap-5">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="grid gap-2 text-sm font-medium">ระยะ (กม.)<input type="number" min="0.1" max="100" step="0.1" value={distance} onChange={(event) => setDistance(event.target.value)} className={dialogInputClass} /></label>
+              <label className="grid gap-2 text-sm font-medium">เวลา (นาที:วินาที)<input type="text" inputMode="numeric" value={time} onChange={(event) => setTime(event.target.value)} className={dialogInputClass} placeholder="59:30 หรือ 1:59:59" /></label>
+            </div>
+            <label className="grid gap-2 text-sm font-medium">วันที่ทดสอบ (ไม่บังคับ)<input type="date" value={date} onChange={(event) => setDate(event.target.value)} className={dialogInputClass} /></label>
+            <div className="border border-ink/20 bg-fog p-4" aria-live="polite">
+              <p className="text-xs text-ink/45">ตัวอย่างผลคำนวณ</p>
+              <p className="mt-1 font-display text-2xl font-semibold tabular-nums">{previewVdot ? `VDOT-style ${previewVdot.toFixed(1)}` : "รอระยะและเวลา"}</p>
+            </div>
+            {error && <p role="alert" className="border-l-4 border-coral bg-coral/10 px-4 py-3 text-sm text-ink">{error}</p>}
+            <div className="grid gap-3 sm:grid-cols-2">
+              {metrics.benchmarkTimeSeconds && (
+                <AlertDialog.Root>
+                  <AlertDialog.Trigger asChild>
+                    <button type="button" disabled={saving} className="min-h-12 border border-ink/25 px-5 font-display text-sm font-semibold outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-60">ลบ benchmark</button>
+                  </AlertDialog.Trigger>
+                  <AlertDialog.Portal>
+                    <AlertDialog.Overlay className="fixed inset-0 z-50 bg-ink/70" />
+                    <AlertDialog.Content className="fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 border border-ink bg-sheet p-6 shadow-xl outline-none sm:p-8">
+                      <AlertDialog.Title className="font-display text-2xl font-semibold text-balance">ลบ benchmark นี้?</AlertDialog.Title>
+                      <AlertDialog.Description className="mt-3 text-sm leading-6 text-pretty text-ink/60">VDOT-style pace จะถูกล้างออกจากโปรไฟล์บน cloud แต่ข้อมูล Threshold และ check-in จะไม่เปลี่ยน</AlertDialog.Description>
+                      <div className="mt-7 grid gap-3 sm:grid-cols-2">
+                        <AlertDialog.Cancel className="min-h-12 border border-ink/25 px-5 font-display text-sm font-semibold outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral">ยกเลิก</AlertDialog.Cancel>
+                        <AlertDialog.Action onClick={() => void clearBenchmark()} className="min-h-12 bg-coral px-5 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/90 focus-visible:ring-2 focus-visible:ring-ink">ยืนยันการลบ</AlertDialog.Action>
+                      </div>
+                    </AlertDialog.Content>
+                  </AlertDialog.Portal>
+                </AlertDialog.Root>
+              )}
+              <button type="submit" disabled={saving} className={cn("min-h-12 bg-ink px-5 font-display text-sm font-semibold text-sheet outline-none hover:bg-moss focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-60", !metrics.benchmarkTimeSeconds && "sm:col-span-2")}>{saving ? "กำลังบันทึก…" : "บันทึกและสร้าง pace"}</button>
+            </div>
+          </form>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+function CheckInDialog({ session, existing, onSave, children }: { session: Session; existing?: CheckIn; onSave: (value: CheckIn) => Promise<void>; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const [rpe, setRpe] = useState(existing?.rpe ?? 3);
+  const [soreness, setSoreness] = useState(existing?.soreness ?? 1);
+  const [sleep, setSleep] = useState(existing?.sleep ?? "7");
+  const [pain, setPain] = useState(existing?.pain ?? false);
+  const [note, setNote] = useState(existing?.note ?? "");
+  const suggestedMinutes = session.detail.match(/\d+/)?.[0] ?? "";
+  const [actualMinutes, setActualMinutes] = useState(existing?.actualMinutes ?? suggestedMinutes);
+  const [distanceKm, setDistanceKm] = useState(existing?.distanceKm ?? "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  async function handleSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    setSaving(true);
+    setError("");
+    try {
+      await onSave({ sessionId: session.id, rpe, soreness, sleep, pain, note, actualMinutes, distanceKm, completedAt: new Date().toISOString() });
+      setOpen(false);
+      toast.success("บันทึก check‑in ขึ้น cloud แล้ว");
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : "บันทึก check-in ไม่สำเร็จ");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Dialog.Root open={open} onOpenChange={setOpen}>
+      <Dialog.Trigger asChild>{children}</Dialog.Trigger>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/70" />
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 overflow-y-auto border border-ink bg-sheet p-6 shadow-xl outline-none sm:p-8">
+          <div className="flex items-start justify-between gap-4">
+            <div><Dialog.Description className="font-display text-xs font-semibold uppercase text-coral">Post-session check‑in</Dialog.Description><Dialog.Title className="mt-1 font-display text-2xl font-semibold text-balance">{session.title}</Dialog.Title></div>
+            <Dialog.Close className="grid size-11 shrink-0 place-items-center border border-ink/20 outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral" aria-label="ปิด"><X aria-hidden="true" className="size-5" /></Dialog.Close>
+          </div>
+
+          <form onSubmit={handleSubmit} className="mt-7 grid gap-6">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="grid gap-2 text-sm font-medium">เวลาจริง (นาที)<input type="number" min="0" max="300" step="1" value={actualMinutes} onChange={(event) => setActualMinutes(event.target.value)} className="min-h-12 border border-ink/25 bg-transparent px-3 text-base tabular-nums outline-none focus:border-ink focus:ring-2 focus:ring-coral" /></label>
+              <label className="grid gap-2 text-sm font-medium">ระยะจริง (กม.)<input type="number" min="0" max="100" step="0.01" value={distanceKm} onChange={(event) => setDistanceKm(event.target.value)} className="min-h-12 border border-ink/25 bg-transparent px-3 text-base tabular-nums outline-none focus:border-ink focus:ring-2 focus:ring-coral" placeholder="ไม่บังคับ" /></label>
+            </div>
+            <RangeField label="RPE" value={rpe} min={1} max={10} hint="1 สบายมาก · 10 เต็มกำลัง" onChange={setRpe} />
+            <RangeField label="อาการล้ากล้ามเนื้อ" value={soreness} min={0} max={5} hint="0 ไม่ล้า · 5 รบกวนการเคลื่อนไหว" onChange={setSoreness} />
+            <label className="grid gap-2 text-sm font-medium">เมื่อคืนได้นอนกี่ชั่วโมง<input type="number" min="0" max="14" step="0.5" value={sleep} onChange={(event) => setSleep(event.target.value)} className="min-h-12 border border-ink/25 bg-transparent px-3 text-base tabular-nums outline-none focus:border-ink focus:ring-2 focus:ring-coral" /></label>
+            <label className="flex min-h-12 cursor-pointer items-center gap-3 border border-ink/20 px-3"><input type="checkbox" checked={pain} onChange={(event) => setPain(event.target.checked)} className="size-5 accent-coral" /><span className="text-sm font-medium">มีอาการเจ็บเฉพาะจุด</span></label>
+            {pain && <label className="grid gap-2 text-sm font-medium">เจ็บตรงไหน<textarea value={note} onChange={(event) => setNote(event.target.value)} rows={3} className="border border-ink/25 bg-transparent p-3 text-base outline-none focus:border-ink focus:ring-2 focus:ring-coral" placeholder="เช่น เอ็นร้อยหวายขวาตึงตอนเริ่มวิ่ง" /></label>}
+            {error && <p role="alert" className="border-l-4 border-coral bg-coral/10 px-4 py-3 text-sm text-ink">{error}</p>}
+            <button type="submit" disabled={saving} className="min-h-12 bg-ink px-5 font-display text-sm font-semibold text-sheet outline-none hover:bg-moss focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-60">{saving ? "กำลังบันทึก…" : "บันทึกการซ้อม"}</button>
+          </form>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+function RangeField({ label, value, min, max, hint, onChange }: { label: string; value: number; min: number; max: number; hint: string; onChange: (value: number) => void }) {
+  return (
+    <label className="grid gap-2 text-sm font-medium">
+      <span className="flex items-center justify-between"><span>{label}</span><strong className="font-display text-2xl font-semibold tabular-nums">{value}</strong></span>
+      <input type="range" min={min} max={max} value={value} onChange={(event) => onChange(Number(event.target.value))} className="w-full accent-coral" />
+      <span className="text-xs font-normal text-ink/45">{hint}</span>
+    </label>
+  );
+}
+
+export default App;

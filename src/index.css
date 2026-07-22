@@ -1,0 +1,40 @@
+@import url("https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=IBM+Plex+Sans+Thai:wght@400;500;600&display=swap");
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "IBM Plex Sans Thai", sans-serif;
+  --font-display: "Chakra Petch", sans-serif;
+  --color-ink: #151614;
+  --color-paper: #f1eee5;
+  --color-sheet: #fbf9f3;
+  --color-coral: #f06445;
+  --color-moss: #536655;
+  --color-fog: #d8d4c9;
+}
+
+:root {
+  font-family: "IBM Plex Sans Thai", sans-serif;
+  color: #1d1d1b;
+  background: #f1eee5;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* { box-sizing: border-box; }
+html { background: #151614; }
+body { margin: 0; min-width: 320px; min-height: 100dvh; background: #f1eee5; }
+button, input, textarea { font: inherit; }
+button, [role="button"] { -webkit-tap-highlight-color: transparent; }
+::selection { color: #151614; background: #ff6b43; }
+
+.font-display { font-family: "Chakra Petch", sans-serif; }
+.paper-grid {
+  background-image:
+    linear-gradient(rgba(29, 29, 27, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(29, 29, 27, 0.045) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; }
+}
