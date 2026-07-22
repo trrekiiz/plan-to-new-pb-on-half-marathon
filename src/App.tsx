@@ -19,6 +19,7 @@ import {
   LogOut,
   Plus,
   Sparkles,
+  Sunrise,
   Upload,
   UserRound,
   X,
@@ -26,8 +27,10 @@ import {
 } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { getReadinessSuggestion, MorningReadinessView } from "./components/MorningReadinessView";
 import { useTrainingCloud } from "./hooks/useTrainingCloud";
 import { cn } from "./lib/utils";
+import { emptyReadinessDraft, localDateString, type DailyReadiness } from "./types/readiness";
 import type {
   AthleteMetrics,
   CheckIn,
@@ -37,7 +40,7 @@ import type {
   UploadRecord,
 } from "./types/training";
 
-type View = "today" | "plan" | "upload" | "profile";
+type View = "today" | "readiness" | "plan" | "upload" | "profile";
 type SessionKind = "rest" | "easy" | "hyrox" | "long";
 
 type Session = {
@@ -116,6 +119,7 @@ const races = [
 
 const navItems = [
   { id: "today" as const, label: "วันนี้", icon: LayoutDashboard },
+  { id: "readiness" as const, label: "เช็กเช้า", icon: Sunrise },
   { id: "plan" as const, label: "ตาราง", icon: CalendarDays },
   { id: "upload" as const, label: "อัปโหลด", icon: Upload },
   { id: "profile" as const, label: "โปรไฟล์", icon: UserRound },
@@ -226,7 +230,27 @@ function getCoachPreferenceModel(events: CoachRatingEvent[]): CoachPreferenceMod
   };
 }
 
-function getLocalCoachFeedback(checkIns: Record<string, CheckIn>, sessions: Session[], preference: CoachPreferenceModel) {
+function morningCoachFeedback(readiness: DailyReadiness, preferenceNote: string) {
+  const suggestion = getReadinessSuggestion(readiness);
+  const score = readiness.readinessScore === null ? "ยังไม่มีคะแนน" : `Readiness ${readiness.readinessScore}/100`;
+  return {
+    recommendationId: `morning:${readiness.readinessDate}:${readiness.confirmedAt}`,
+    title: suggestion.title,
+    body: `${suggestion.body} สัญญาณเช้า: ${suggestion.reasons.join(" · ")}`,
+    action: suggestion.action,
+    pace: score,
+    confidence: readiness.readinessScore === null ? 76 : 92,
+    preferenceNote: `Morning check · ${preferenceNote}`,
+    safetyLock: suggestion.level === "hold",
+  };
+}
+
+function getLocalCoachFeedback(
+  checkIns: Record<string, CheckIn>,
+  sessions: Session[],
+  preference: CoachPreferenceModel,
+  morningReadiness: DailyReadiness | null,
+) {
   const orderedSessions = sessions
     .map((session) => ({ session, checkIn: checkIns[session.id] }))
     .filter((entry): entry is { session: Session; checkIn: CheckIn } => Boolean(entry.checkIn));
@@ -242,8 +266,10 @@ function getLocalCoachFeedback(checkIns: Record<string, CheckIn>, sessions: Sess
   const preferenceNote = preference.feedbackCount
     ? `${preference.feedbackCount} feedback · ${preference.label}`
     : "ยังไม่มี preference feedback";
+  const morningSuggestion = morningReadiness ? getReadinessSuggestion(morningReadiness) : null;
 
   if (ordered.length === 0) {
+    if (morningReadiness) return morningCoachFeedback(morningReadiness, preferenceNote);
     return {
       recommendationId,
       title: "รอ baseline ครั้งแรก",
@@ -284,6 +310,10 @@ function getLocalCoachFeedback(checkIns: Record<string, CheckIn>, sessions: Sess
     };
   }
 
+  if (morningReadiness && morningSuggestion?.level === "hold") {
+    return morningCoachFeedback(morningReadiness, preferenceNote);
+  }
+
   if (latest.rpe >= 7 || latest.soreness >= 3 || (sleep > 0 && sleep < 6)) {
     const reduction = Math.round(clamp(20 - preference.intensityBias * 40, 15, 25));
     return {
@@ -296,6 +326,10 @@ function getLocalCoachFeedback(checkIns: Record<string, CheckIn>, sessions: Sess
       preferenceNote,
       safetyLock: false,
     };
+  }
+
+  if (morningReadiness && morningSuggestion?.level !== "go") {
+    return morningCoachFeedback(morningReadiness, preferenceNote);
   }
 
   if (ordered.length < 3) {
@@ -330,6 +364,9 @@ function App() {
   const [view, setView] = useState<View>("today");
   const cloud = useTrainingCloud(defaultMetrics);
   const { checkIns, uploads, hyroxDay, metrics, coachRatings } = cloud;
+  const todayReadiness = cloud.readinessHistory.find(
+    (entry) => entry.readinessDate === localDateString(),
+  ) || null;
   const targets = useMemo(() => getTrainingTargets(metrics), [metrics]);
   const sessions = useMemo(() => getSessions(hyroxDay, targets), [hyroxDay, targets]);
 
@@ -365,6 +402,7 @@ function App() {
             <p className="font-display text-xs font-semibold uppercase text-ink/50">Road to Bangsaen21</p>
             <h1 className="font-display text-xl font-semibold text-balance sm:text-2xl">
               {view === "today" && "กลับมาวิ่งอย่างฉลาด"}
+              {view === "readiness" && "Morning Readiness"}
               {view === "plan" && "แผนฝึก 22 สัปดาห์"}
               {view === "upload" && "นำเข้ากิจกรรม"}
               {view === "profile" && "ข้อมูลนักวิ่ง"}
@@ -391,8 +429,9 @@ function App() {
 
         <CloudStatusBar configured={cloud.configured} state={cloud.syncState} error={cloud.cloudError} />
 
-        {view === "today" && <TodayView sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} completedRuns={completedRuns} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} coachRatings={coachRatings} onSaveCoachRating={cloud.saveCoachRating} onNavigate={handleNavigate} />}
-        {view === "plan" && <PlanView sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} />}
+        {view === "today" && <TodayView sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} completedRuns={completedRuns} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} coachRatings={coachRatings} onSaveCoachRating={cloud.saveCoachRating} morningReadiness={todayReadiness} onNavigate={handleNavigate} />}
+        {view === "readiness" && <MorningReadinessView cloudEnabled={cloud.configured} latest={cloud.readinessHistory[0] || null} history={cloud.readinessHistory} loading={cloud.syncState === "loading"} onUpload={cloud.uploadReadinessScreenshot} onCreateManualDraft={emptyReadinessDraft} onConfirm={cloud.confirmReadiness} />}
+        {view === "plan" && <PlanView sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} morningReadiness={todayReadiness} />}
         {view === "upload" && <UploadView uploads={uploads} onUpload={cloud.uploadActivityFiles} cloudEnabled={cloud.configured} />}
         {view === "profile" && <ProfileView metrics={metrics} onSaveThreshold={cloud.saveThreshold} onSaveBenchmark={cloud.saveBenchmark} targets={targets} />}
       </main>
@@ -540,7 +579,7 @@ function Sidebar({ currentView, onNavigate }: { currentView: View; onNavigate: (
 function MobileNav({ currentView, onNavigate }: { currentView: View; onNavigate: (view: View) => void }) {
   return (
     <nav
-      className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-4 border-t border-sheet/15 bg-ink px-2 pt-2 text-sheet lg:hidden"
+      className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-sheet/15 bg-ink px-1 pt-2 text-sheet lg:hidden"
       style={{ paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))" }}
       aria-label="เมนูมือถือ"
     >
@@ -576,6 +615,7 @@ function TodayView({
   onSaveCheckIn,
   coachRatings,
   onSaveCoachRating,
+  morningReadiness,
   onNavigate,
 }: {
   sessions: Session[];
@@ -587,10 +627,11 @@ function TodayView({
   onSaveCheckIn: (sessionId: string, value: CheckIn) => Promise<void>;
   coachRatings: CoachRatingEvent[];
   onSaveCoachRating: (event: CoachRatingEvent | null, recommendationId: string) => Promise<void>;
+  morningReadiness: DailyReadiness | null;
   onNavigate: (view: View) => void;
 }) {
   const preferenceModel = useMemo(() => getCoachPreferenceModel(coachRatings), [coachRatings]);
-  const coachFeedback = getLocalCoachFeedback(checkIns, sessions, preferenceModel);
+  const coachFeedback = getLocalCoachFeedback(checkIns, sessions, preferenceModel, morningReadiness);
   const currentRating = coachRatings.find((event) => event.recommendationId === coachFeedback.recommendationId)?.rating;
 
   async function handleCoachRating(rating: CoachRating) {
@@ -931,7 +972,49 @@ function RLRFFramework({ targets }: { targets: TrainingTargets }) {
   );
 }
 
-function PlanView({ sessions, targets, hyroxDay, setHyroxDay, checkIns, onSaveCheckIn }: { sessions: Session[]; targets: TrainingTargets; hyroxDay: HyroxDay; setHyroxDay: (day: HyroxDay) => void; checkIns: Record<string, CheckIn>; onSaveCheckIn: (sessionId: string, value: CheckIn) => Promise<void> }) {
+function MorningPlanDecision({ readiness }: { readiness: DailyReadiness }) {
+  const suggestion = getReadinessSuggestion(readiness);
+  return (
+    <section
+      className={cn(
+        "mt-4 grid gap-4 border p-5 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center",
+        suggestion.level === "hold" && "border-coral bg-coral text-ink",
+        suggestion.level === "adjust" && "border-ink bg-ink text-sheet",
+        suggestion.level === "check" && "border-ink/25 bg-fog text-ink",
+        suggestion.level === "go" && "border-moss bg-moss text-sheet",
+      )}
+      aria-live="polite"
+    >
+      <div>
+        <p className="font-display text-xs font-semibold uppercase opacity-70">Morning decision layer</p>
+        <h4 className="mt-1 font-display text-xl font-semibold text-balance">{suggestion.title}</h4>
+        <p className="mt-2 text-sm leading-6 text-pretty opacity-80">{suggestion.action}</p>
+      </div>
+      <div className="border border-current/25 px-4 py-3 text-center">
+        <p className="font-display text-2xl font-semibold tabular-nums">{readiness.readinessScore ?? "—"}</p>
+        <p className="text-xs opacity-70">วันนี้ · ไม่เขียนทับตารางฐาน</p>
+      </div>
+    </section>
+  );
+}
+
+function PlanView({
+  sessions,
+  targets,
+  hyroxDay,
+  setHyroxDay,
+  checkIns,
+  onSaveCheckIn,
+  morningReadiness,
+}: {
+  sessions: Session[];
+  targets: TrainingTargets;
+  hyroxDay: HyroxDay;
+  setHyroxDay: (day: HyroxDay) => void;
+  checkIns: Record<string, CheckIn>;
+  onSaveCheckIn: (sessionId: string, value: CheckIn) => Promise<void>;
+  morningReadiness: DailyReadiness | null;
+}) {
   const phases = [
     { number: "01", date: "20 ก.ค.–16 ส.ค.", title: "Return to run", detail: "สร้างความสม่ำเสมอ 3 วันวิ่ง โดยไม่เจ็บ", active: true },
     { number: "02", date: "17 ส.ค.–13 ก.ย.", title: "Aerobic base", detail: "ขยับ long run สู่ 75–90 นาที และเตรียมรับ Key Run โดยไม่เพิ่มวันหนัก", active: false },
@@ -994,6 +1077,7 @@ function PlanView({ sessions, targets, hyroxDay, setHyroxDay, checkIns, onSaveCh
             <div><p className="font-display text-xs font-semibold uppercase text-ink/45">20–26 กรกฎาคม</p><h3 className="mt-1 font-display text-2xl font-semibold">สัปดาห์นี้</h3></div>
             <p className="text-sm text-ink/55">Run 125–135 นาที · HYROX 1 ครั้ง</p>
           </div>
+          {morningReadiness && <MorningPlanDecision readiness={morningReadiness} />}
           <WeekendPlanner hyroxDay={hyroxDay} onChange={setHyroxDay} checkIns={checkIns} />
           <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20">
             {sessions.map((session) => (

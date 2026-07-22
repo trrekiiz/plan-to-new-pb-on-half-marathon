@@ -7,8 +7,9 @@
 - React 19 + TypeScript + Vite
 - Tailwind CSS 4
 - Supabase Auth — Magic Link
-- Supabase PostgreSQL — profile, threshold history, check-in และ coach feedback
-- Supabase Private Storage — ไฟล์ FIT, GPX และ TCX
+- Supabase PostgreSQL — profile, threshold history, check-in, Morning Readiness และ coach feedback
+- Supabase Private Storage — ไฟล์ FIT/GPX/TCX และภาพหน้าจอ Garmin
+- Vercel Functions + AI SDK — อ่านภาพเป็น structured data ผ่าน Vercel AI Gateway
 - Vercel — production hosting
 - Cloudflare — จัดการ DNS ของ custom subdomain
 
@@ -19,7 +20,7 @@
 ```bash
 npm install
 cp .env.example .env.local
-npm run dev
+npx vercel dev
 ```
 
 ใส่ค่าต่อไปนี้ใน `.env.local`
@@ -27,15 +28,23 @@ npm run dev
 ```env
 VITE_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
 VITE_SUPABASE_ANON_KEY=YOUR_SUPABASE_PUBLISHABLE_OR_ANON_KEY
+SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
+SUPABASE_ANON_KEY=YOUR_SUPABASE_PUBLISHABLE_OR_ANON_KEY
+AI_GATEWAY_API_KEY=YOUR_VERCEL_AI_GATEWAY_KEY
+READINESS_VISION_MODEL=google/gemini-2.5-flash
 ```
 
 ค่า publishable/anon key เปิดเผยใน browser ได้เมื่อเปิด Row Level Security ตาม migration นี้ ห้ามนำ `service_role` key มาใส่ในตัวแปรที่ขึ้นต้นด้วย `VITE_`
 
+ใช้ `npm run dev` ได้หากต้องการดูเฉพาะ frontend แต่ route `/api/readiness/parse` จะทำงานเมื่อรันผ่าน `vercel dev` หรือ deploy บน Vercel เท่านั้น ตัวแปร `AI_GATEWAY_API_KEY` ต้องเป็น server-side secret และห้ามขึ้นต้นด้วย `VITE_`
+
 ## ตั้งค่า Supabase
 
 1. สร้าง Supabase project
-2. เปิด SQL Editor และรันไฟล์ `supabase/migrations/202607220001_initial_cloud_schema.sql` หรือใช้ Supabase CLI แล้วสั่ง `supabase db push`
-3. ตรวจว่ามี private bucket ชื่อ `activity-files`
+2. เปิด SQL Editor และรัน migration ตามลำดับ หรือใช้ Supabase CLI แล้วสั่ง `supabase db push`
+   - `supabase/migrations/202607220001_initial_cloud_schema.sql`
+   - `supabase/migrations/202607220002_morning_readiness.sql`
+3. ตรวจว่ามี private bucket ชื่อ `activity-files` และ `readiness-screenshots`
 4. ใน Authentication > URL Configuration เพิ่ม:
    - Site URL: production URL บน Vercel
    - Redirect URLs: `http://localhost:5173/**` และ production/custom domain
@@ -49,13 +58,16 @@ Migration จะสร้าง:
 - `activity_files` — metadata ของไฟล์ใน private storage
 - `coach_ratings` — feedback เบาไป/พอดี/หนักไป
 - `coach_recommendations` — รองรับการเก็บผล rule engine หรือ AI รุ่นถัดไป
-- RLS policies ให้แต่ละบัญชีอ่านและแก้ไขได้เฉพาะข้อมูลของตัวเอง
+- `readiness_imports` — metadata, สถานะ OCR และค่าดิบที่ AI อ่านจากภาพ
+- `readiness_parse_events` — immutable attempt ledger สำหรับ lease และ rate limit ของ AI
+- `daily_readiness` — ค่าที่ผู้ใช้ตรวจและยืนยันแล้ว รวม subjective check-in
+- RLS policies ให้แต่ละบัญชีเข้าถึงเฉพาะข้อมูลของตัวเอง และให้ RPC ฝั่งฐานข้อมูลเป็นผู้เปลี่ยนสถานะ/ledger ของ AI
 
 ## Deploy บน Vercel
 
 1. Import GitHub repository นี้ใน Vercel
 2. Framework preset เลือก Vite
-3. เพิ่ม `VITE_SUPABASE_URL` และ `VITE_SUPABASE_ANON_KEY` ใน Environment Variables
+3. เพิ่ม Environment Variables จาก `.env.example` โดยตั้ง `AI_GATEWAY_API_KEY` เป็น secret และตั้ง `READINESS_VISION_MODEL` เป็น model ที่รองรับภาพ
 4. Deploy แล้วนำ production URL ไปเพิ่มใน Supabase Auth Redirect URLs
 5. เพิ่ม custom subdomain ใน Vercel > Domains
 6. ที่ Cloudflare สร้าง CNAME ตาม target ที่ Vercel แสดง โดยเริ่มจาก DNS only เพื่อให้การ verify ตรงไปตรงมา
@@ -66,13 +78,22 @@ Migration จะสร้าง:
 Browser
   ├─ Supabase Auth (Magic Link)
   ├─ PostgreSQL ผ่าน RLS
-  └─ Private Storage: user-id/activity-id.fit
+  ├─ Private Storage: user-id/activity-id.fit
+  └─ Private Storage: user-id/date/readiness-image.webp
 
 Vercel
-  └─ Static React application
+  ├─ Static React application
+  └─ /api/readiness/parse
+       ├─ ตรวจ Supabase JWT ของผู้ใช้
+       ├─ ดาวน์โหลดภาพผ่าน private Storage + RLS
+       └─ AI Gateway → structured values → readiness_imports
 ```
 
-Local coach ในรุ่นนี้ยังเป็น deterministic safety rules + preference learning จึงไม่มี AI key ฝังใน frontend หากเพิ่ม AI ภายหลัง ให้เรียกผ่าน Vercel Function และเก็บ secret เป็น server-only environment variable
+Morning Readiness ทำงานเป็น 4 ขั้น: อัปโหลดภาพ → AI ถอดเฉพาะค่าที่มองเห็น → ผู้ใช้ตรวจแก้ → บันทึกค่าที่ยืนยันแล้ว จากนั้น local safety rules จึงค่อยให้คำแนะนำโดยดูคะแนนร่วมกับพลังงาน ความล้าขา ความเครียด อาการเจ็บและอาการป่วย ภาพรองรับ JPG/PNG/WebP ขนาดต้นฉบับไม่เกิน 8 MB และ browser จะย่อเป็น WebP เมื่อทำได้
+
+เมื่อยืนยันข้อมูลของวันปัจจุบัน คำแนะนำจะเข้าไปเป็น decision layer ในหน้า Today และ Plan ทันที โดยไม่เขียนทับตารางฐานถาวร หากมี pain/illness หรือ readiness ต่ำ safety rule จะมีสิทธิ์เหนือ preference feedback
+
+AI ไม่มีสิทธิ์แก้ตารางโดยตรง และค่า OCR ที่ยังไม่ยืนยันจะไม่ถูกนำไปใช้ ส่วน local coach เดิมยังเป็น deterministic safety rules + preference learning จึงยังทำงานได้แม้ AI อ่านภาพล้มเหลว การเปลี่ยนสถานะ OCR ใช้ database RPC พร้อม lease และจำกัดการเรียก AI ไม่เกิน 3 ครั้งต่อภาพ และ 12 ครั้งต่อบัญชีในช่วงเวลา 24 ชั่วโมง โดยผู้ใช้ยังยืนยันค่าที่กรอกเองได้จากทุกสถานะ ควรตั้ง spend limit ที่ AI Gateway เพิ่มอีกชั้นก่อนเปิดรับผู้ใช้ภายนอก
 
 ## ตรวจ build
 

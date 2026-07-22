@@ -1,6 +1,15 @@
 import type { Session, User } from "@supabase/supabase-js";
 import { useCallback, useEffect, useState } from "react";
+import { prepareReadinessScreenshot } from "../lib/readiness-image";
 import { isSupabaseConfigured, supabase } from "../lib/supabase";
+import {
+  emptyReadinessDraft,
+  localDateString,
+  type DailyReadiness,
+  type ParsedReadinessPayload,
+  type ReadinessDraft,
+  type ReadinessLabel,
+} from "../types/readiness";
 import type {
   AthleteMetrics,
   CheckIn,
@@ -12,6 +21,8 @@ import type {
 type SyncState = "preview" | "loading" | "synced" | "saving" | "error";
 
 type ProfileRow = Record<string, unknown>;
+
+const readinessLabels = new Set<ReadinessLabel>(["poor", "low", "moderate", "high", "prime", "unknown"]);
 
 function optionalNumber(value: unknown) {
   if (value === null || value === undefined || value === "") return undefined;
@@ -68,6 +79,82 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : "เกิดข้อผิดพลาดระหว่างเชื่อมต่อ Supabase";
 }
 
+function readinessLabel(value: unknown): ReadinessLabel {
+  return readinessLabels.has(value as ReadinessLabel) ? value as ReadinessLabel : "unknown";
+}
+
+function nullableNumber(value: unknown) {
+  return value === null || value === undefined || value === "" ? null : optionalNumber(value) ?? null;
+}
+
+function readinessFromRow(row: Record<string, unknown>): DailyReadiness {
+  return {
+    id: String(row.id),
+    readinessDate: String(row.readiness_date),
+    readinessScore: nullableNumber(row.readiness_score),
+    readinessLabel: readinessLabel(row.readiness_label),
+    sleepScore: nullableNumber(row.sleep_score),
+    recoveryHours: nullableNumber(row.recovery_hours),
+    hrvStatus: String(row.hrv_status || ""),
+    acuteLoadStatus: String(row.acute_load_status || ""),
+    sleepHistoryStatus: String(row.sleep_history_status || ""),
+    stressHistoryStatus: String(row.stress_history_status || ""),
+    energy: requiredNumber(row.energy, 3),
+    legSoreness: requiredNumber(row.leg_soreness, 0),
+    workStress: requiredNumber(row.work_stress, 3),
+    pain: Boolean(row.pain),
+    illness: Boolean(row.illness),
+    notes: String(row.notes || ""),
+    sourceImportId: row.source_import_id ? String(row.source_import_id) : undefined,
+    source: row.source === "manual" ? "manual" : "garmin_screenshot",
+    confirmedAt: String(row.confirmed_at || row.updated_at || row.created_at || new Date().toISOString()),
+  };
+}
+
+function sortReadinessHistory(entries: DailyReadiness[]) {
+  return [...entries].sort((left, right) =>
+    right.readinessDate.localeCompare(left.readinessDate)
+      || right.confirmedAt.localeCompare(left.confirmedAt));
+}
+
+function isIsoDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const year = Number(value.slice(0, 4));
+  if (year < 2000 || year > 2100) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+function draftFromParsed(
+  parsed: Partial<ParsedReadinessPayload> | null,
+  fallbackDate: string,
+  importId: string,
+  imageName: string,
+): ReadinessDraft {
+  const draft = emptyReadinessDraft(isIsoDate(parsed?.capturedDate) ? parsed.capturedDate : fallbackDate);
+  return {
+    ...draft,
+    importId,
+    imageName,
+    readinessScore: nullableNumber(parsed?.readinessScore),
+    readinessLabel: readinessLabel(parsed?.readinessLabel),
+    sleepScore: nullableNumber(parsed?.sleepScore),
+    recoveryHours: nullableNumber(parsed?.recoveryHours),
+    hrvStatus: String(parsed?.hrvStatus || ""),
+    acuteLoadStatus: String(parsed?.acuteLoadStatus || ""),
+    sleepHistoryStatus: String(parsed?.sleepHistoryStatus || ""),
+    stressHistoryStatus: String(parsed?.stressHistoryStatus || ""),
+    notes: String(parsed?.notes || ""),
+    confidence: nullableNumber(parsed?.confidence),
+  };
+}
+
+function assertRange(label: string, value: number | null, min: number, max: number) {
+  if (value !== null && (!Number.isFinite(value) || value < min || value > max)) {
+    throw new Error(`${label} ต้องอยู่ระหว่าง ${min}–${max}`);
+  }
+}
+
 export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
   const [session, setSession] = useState<Session | null>(null);
   const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
@@ -79,6 +166,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
   const [hyroxDay, setHyroxDayState] = useState<HyroxDay>("sat");
   const [metrics, setMetricsState] = useState<AthleteMetrics>(defaultMetrics);
   const [coachRatings, setCoachRatings] = useState<CoachRatingEvent[]>([]);
+  const [readinessHistory, setReadinessHistory] = useState<DailyReadiness[]>([]);
 
   useEffect(() => {
     if (!supabase) return;
@@ -103,6 +191,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
         setCheckIns({});
         setUploads([]);
         setCoachRatings([]);
+        setReadinessHistory([]);
         setMetricsState(defaultMetrics);
         setHyroxDayState("sat");
         setDataReady(true);
@@ -140,15 +229,17 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
         profileResult = seeded;
       }
 
-      const [checkInResult, uploadResult, ratingResult] = await Promise.all([
+      const [checkInResult, uploadResult, ratingResult, readinessResult] = await Promise.all([
         supabase.from("workout_checkins").select("*").eq("user_id", user.id).order("completed_at"),
         supabase.from("activity_files").select("*").eq("user_id", user.id).order("uploaded_at", { ascending: false }),
         supabase.from("coach_ratings").select("*").eq("user_id", user.id).order("created_at"),
+        supabase.from("daily_readiness").select("*").eq("user_id", user.id).order("readiness_date", { ascending: false }).limit(90),
       ]);
 
       if (checkInResult.error) throw checkInResult.error;
       if (uploadResult.error) throw uploadResult.error;
       if (ratingResult.error) throw ratingResult.error;
+      if (readinessResult.error) throw readinessResult.error;
 
       const nextCheckIns = Object.fromEntries(
         (checkInResult.data || []).map((row) => [
@@ -182,6 +273,9 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
         rating: row.rating,
         createdAt: row.created_at,
       })));
+      setReadinessHistory(sortReadinessHistory(
+        (readinessResult.data || []).map((row) => readinessFromRow(row as Record<string, unknown>)),
+      ));
       setSyncState("synced");
     } catch (error) {
       setCloudError(errorMessage(error));
@@ -394,6 +488,151 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
     });
   }
 
+  async function uploadReadinessScreenshot(file: File): Promise<ReadinessDraft> {
+    const originalName = file.name || "morning-readiness";
+    const capturedOn = localDateString();
+    const prepared = await prepareReadinessScreenshot(file);
+    const client = supabase;
+
+    if (!client || !session) {
+      return {
+        ...emptyReadinessDraft(capturedOn),
+        imageName: originalName,
+        parseError: "Preview mode ยังเรียก AI ไม่ได้ กรุณากรอกค่าจากภาพด้วยตนเอง",
+      };
+    }
+
+    setSyncState("saving");
+    setCloudError("");
+    const importId = crypto.randomUUID();
+    const extension = prepared.type === "image/png" ? "png" : prepared.type === "image/jpeg" ? "jpg" : "webp";
+    const storagePath = `${session.user.id}/${capturedOn}/${importId}.${extension}`;
+
+    try {
+      const { error: uploadError } = await client.storage
+        .from("readiness-screenshots")
+        .upload(storagePath, prepared, {
+          cacheControl: "3600",
+          contentType: prepared.type,
+          upsert: false,
+        });
+      if (uploadError) throw uploadError;
+
+      const { error: insertError } = await client.from("readiness_imports").insert({
+        id: importId,
+        user_id: session.user.id,
+        captured_on: capturedOn,
+        storage_path: storagePath,
+        original_name: originalName,
+        size_bytes: prepared.size,
+        mime_type: prepared.type,
+        status: "uploaded",
+      });
+      if (insertError) {
+        await client.storage.from("readiness-screenshots").remove([storagePath]);
+        throw insertError;
+      }
+
+      try {
+        const response = await fetch("/api/readiness/parse", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${session.access_token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ importId }),
+        });
+        const body = await response.json().catch(() => ({})) as {
+          error?: string;
+          parsed?: Partial<ParsedReadinessPayload>;
+          data?: Partial<ParsedReadinessPayload>;
+        };
+        if (!response.ok) throw new Error(body.error || "AI อ่านภาพไม่สำเร็จ");
+        setSyncState("synced");
+        return draftFromParsed(body.parsed || body.data || null, capturedOn, importId, originalName);
+      } catch (parseError) {
+        const message = errorMessage(parseError);
+        setSyncState("synced");
+        return {
+          ...emptyReadinessDraft(capturedOn),
+          importId,
+          imageName: originalName,
+          parseError: `${message} — ภาพถูกเก็บแล้วและยังกรอกค่าเองได้`,
+        };
+      }
+    } catch (error) {
+      setCloudError(errorMessage(error));
+      setSyncState("error");
+      throw error;
+    }
+  }
+
+  async function confirmReadiness(draft: ReadinessDraft) {
+    if (!isIsoDate(draft.readinessDate)) throw new Error("วันที่ Readiness ไม่ถูกต้อง");
+    assertRange("Training Readiness", draft.readinessScore, 1, 100);
+    assertRange("Sleep score", draft.sleepScore, 0, 100);
+    assertRange("Recovery time", draft.recoveryHours, 0, 240);
+    assertRange("Energy", draft.energy, 1, 5);
+    assertRange("Leg soreness", draft.legSoreness, 0, 5);
+    assertRange("Work stress", draft.workStress, 1, 5);
+
+    const client = supabase;
+    if (!client || !session) {
+      const previewRow: DailyReadiness = {
+        ...draft,
+        id: `preview:${draft.readinessDate}`,
+        sourceImportId: draft.importId,
+        source: draft.importId ? "garmin_screenshot" : "manual",
+        confirmedAt: new Date().toISOString(),
+      };
+      setReadinessHistory((current) => sortReadinessHistory([
+        previewRow,
+        ...current.filter((item) => item.readinessDate !== draft.readinessDate),
+      ]));
+      return;
+    }
+
+    await withSavingState(async () => {
+      const confirmedAt = new Date().toISOString();
+      const { data, error } = await client.from("daily_readiness").upsert({
+        user_id: session.user.id,
+        readiness_date: draft.readinessDate,
+        readiness_score: draft.readinessScore,
+        readiness_label: draft.readinessLabel,
+        sleep_score: draft.sleepScore,
+        recovery_hours: draft.recoveryHours,
+        hrv_status: draft.hrvStatus || null,
+        acute_load_status: draft.acuteLoadStatus || null,
+        sleep_history_status: draft.sleepHistoryStatus || null,
+        stress_history_status: draft.stressHistoryStatus || null,
+        energy: draft.energy,
+        leg_soreness: draft.legSoreness,
+        pain: draft.pain,
+        illness: draft.illness,
+        work_stress: draft.workStress,
+        notes: draft.notes || null,
+        source_import_id: draft.importId || null,
+        source: draft.importId ? "garmin_screenshot" : "manual",
+        confirmed_at: confirmedAt,
+      }, { onConflict: "user_id,readiness_date" }).select("*").single();
+      if (error) throw error;
+
+      if (draft.importId) {
+        const { data: importConfirmed, error: importError } = await client.rpc("confirm_readiness_import", {
+          p_import_id: draft.importId,
+        });
+        if (importError) throw importError;
+        if (importConfirmed !== true) throw new Error("ไม่พบภาพ Readiness ที่ต้องการยืนยัน");
+      }
+
+      const saved = readinessFromRow(data as Record<string, unknown>);
+      setReadinessHistory((current) => sortReadinessHistory([
+        saved,
+        ...current.filter((item) => item.readinessDate !== saved.readinessDate),
+      ]));
+    });
+  }
+
   return {
     authReady,
     cloudError,
@@ -403,6 +642,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
     dataReady,
     hyroxDay,
     metrics,
+    readinessHistory,
     session,
     signInWithEmail,
     signOut,
@@ -411,8 +651,10 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
     saveCoachRating,
     saveHyroxDay,
     saveThreshold,
+    confirmReadiness,
     syncState,
     uploadActivityFiles,
+    uploadReadinessScreenshot,
     uploads,
   };
 }
