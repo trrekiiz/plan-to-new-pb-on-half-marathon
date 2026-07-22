@@ -30,13 +30,14 @@ VITE_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
 VITE_SUPABASE_ANON_KEY=YOUR_SUPABASE_PUBLISHABLE_OR_ANON_KEY
 SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
 SUPABASE_ANON_KEY=YOUR_SUPABASE_PUBLISHABLE_OR_ANON_KEY
-AI_GATEWAY_API_KEY=YOUR_VERCEL_AI_GATEWAY_KEY
 READINESS_VISION_MODEL=google/gemini-2.5-flash
+# ใช้เฉพาะ local นอก Vercel หากต้องการเรียก AI Gateway
+AI_GATEWAY_API_KEY=YOUR_OPTIONAL_LOCAL_VERCEL_AI_GATEWAY_KEY
 ```
 
 ค่า publishable/anon key เปิดเผยใน browser ได้เมื่อเปิด Row Level Security ตาม migration นี้ ห้ามนำ `service_role` key มาใส่ในตัวแปรที่ขึ้นต้นด้วย `VITE_`
 
-ใช้ `npm run dev` ได้หากต้องการดูเฉพาะ frontend แต่ route `/api/readiness/parse` จะทำงานเมื่อรันผ่าน `vercel dev` หรือ deploy บน Vercel เท่านั้น ตัวแปร `AI_GATEWAY_API_KEY` ต้องเป็น server-side secret และห้ามขึ้นต้นด้วย `VITE_`
+ใช้ `npm run dev` ได้หากต้องการดูเฉพาะ frontend แต่ route `/api/readiness/parse` จะทำงานเมื่อรันผ่าน `vercel dev` หรือ deploy บน Vercel เท่านั้น บน Vercel ระบบจะใช้ `VERCEL_OIDC_TOKEN` ที่ platform ใส่ให้อัตโนมัติเพื่อเรียก AI Gateway จึงไม่ต้องตั้ง `AI_GATEWAY_API_KEY` เอง ส่วนการรัน local นอก Vercel จึงค่อยใส่ key นี้เป็น server-side secret และห้ามขึ้นต้นด้วย `VITE_`
 
 ## ตั้งค่า Supabase
 
@@ -67,10 +68,10 @@ Migration จะสร้าง:
 
 1. Import GitHub repository นี้ใน Vercel
 2. Framework preset เลือก Vite
-3. เพิ่ม Environment Variables จาก `.env.example` โดยตั้ง `AI_GATEWAY_API_KEY` เป็น secret และตั้ง `READINESS_VISION_MODEL` เป็น model ที่รองรับภาพ
+3. เพิ่ม Environment Variables ของ Supabase จาก `.env.example` และตั้ง `READINESS_VISION_MODEL` เป็น model ที่รองรับภาพ; production บน Vercel ใช้ OIDC กับ AI Gateway อัตโนมัติ
 4. Deploy แล้วนำ production URL ไปเพิ่มใน Supabase Auth Redirect URLs
 5. เพิ่ม custom subdomain ใน Vercel > Domains
-6. ที่ Cloudflare สร้าง CNAME ตาม target ที่ Vercel แสดง โดยเริ่มจาก DNS only เพื่อให้การ verify ตรงไปตรงมา
+6. ที่ Cloudflare สร้าง DNS record ชนิดและค่าเป้าหมายตามที่ Vercel แสดง โดยเริ่มจาก DNS only เพื่อให้การ verify ตรงไปตรงมา
 
 ## Data flow
 
