@@ -240,7 +240,7 @@ export function MorningReadinessView({
 
   return (
     <div className="paper-grid px-5 py-6 sm:px-8 lg:px-10 lg:py-8">
-      <section className="grid border border-ink bg-sheet lg:grid-cols-[minmax(0,1.25fr)_minmax(20rem,0.75fr)]">
+      <section className="grid border border-ink bg-sheet xl:grid-cols-[minmax(0,1.25fr)_minmax(20rem,0.75fr)]">
         <div className="p-6 sm:p-8 lg:p-10">
           <div className="flex items-center gap-2 font-display text-xs font-semibold uppercase text-coral">
             <Sunrise aria-hidden="true" className="size-4" />
@@ -320,14 +320,14 @@ export function MorningReadinessView({
                 <p className="font-display text-xs font-semibold uppercase text-coral">Review before save</p>
                 <h2 className="mt-1 font-display text-2xl font-semibold text-balance">ตรวจค่าที่อ่านจากภาพ</h2>
                 <p className="mt-2 text-sm text-pretty text-ink/65">
-                  {draft.imageName ? `${draft.imageName} · ${confidenceText(draft.confidence)}` : "กรอกเอง · ไม่มีการอ่านค่าด้วย AI"}
+                  <span className="break-all">{draft.imageName ? `${draft.imageName} · ${confidenceText(draft.confidence)}` : "กรอกเอง · ไม่มีการอ่านค่าด้วย AI"}</span>
                 </p>
               </div>
               <DiscardDraftButton onDiscard={() => { setDraft(null); setLocalError(""); }} />
             </div>
 
             {draft.parseError && (
-              <div role="alert" className="mx-5 mt-5 border-l-4 border-coral bg-coral/10 px-4 py-3 text-sm text-pretty text-ink sm:mx-7">
+              <div role="alert" className="mx-5 mt-5 break-words border-l-4 border-coral bg-coral/10 px-4 py-3 text-sm text-pretty text-ink sm:mx-7">
                 AI อ่านภาพไม่ครบ: {draft.parseError} — ตรวจและเติมค่าด้วยตัวเองก่อนบันทึกได้
               </div>
             )}
@@ -521,7 +521,7 @@ export function MorningReadinessView({
 function LatestReadinessCard({ latest, loading }: { latest: DailyReadiness | null; loading: boolean }) {
   if (loading && !latest) {
     return (
-      <div className="grid content-center gap-4 border-t border-ink bg-ink p-6 text-sheet lg:border-l lg:border-t-0 sm:p-8" aria-label="กำลังโหลดความพร้อมล่าสุด">
+      <div className="grid content-center gap-4 border-t border-ink bg-ink p-6 text-sheet sm:p-8 xl:border-l xl:border-t-0" aria-label="กำลังโหลดความพร้อมล่าสุด">
         <div className="h-3 w-28 bg-sheet/20" />
         <div className="size-24 bg-sheet/15" />
         <div className="h-4 w-48 bg-sheet/15" />
@@ -531,7 +531,7 @@ function LatestReadinessCard({ latest, loading }: { latest: DailyReadiness | nul
 
   if (!latest) {
     return (
-      <div className="grid content-center border-t border-ink bg-ink p-6 text-sheet lg:border-l lg:border-t-0 sm:p-8">
+      <div className="grid content-center border-t border-ink bg-ink p-6 text-sheet sm:p-8 xl:border-l xl:border-t-0">
         <FileImage aria-hidden="true" className="size-8 text-coral" />
         <h3 className="mt-5 font-display text-2xl font-semibold text-balance">ยังไม่มี baseline ตอนเช้า</h3>
         <p className="mt-3 text-sm leading-6 text-pretty text-sheet/70">เริ่มจากภาพเดียวหรือกรอกเอง แล้วใช้ความเปลี่ยนแปลงหลายวันแทนการตัดสินจากคะแนนครั้งเดียว</p>
@@ -541,7 +541,7 @@ function LatestReadinessCard({ latest, loading }: { latest: DailyReadiness | nul
 
   const suggestion = getReadinessSuggestion(latest);
   return (
-    <div className="border-t border-ink bg-ink p-6 text-sheet lg:border-l lg:border-t-0 sm:p-8">
+    <div className="border-t border-ink bg-ink p-6 text-sheet sm:p-8 xl:border-l xl:border-t-0">
       <div className="flex items-center justify-between gap-3">
         <p className="font-display text-xs font-semibold uppercase text-coral">Latest confirmed</p>
         <span className="text-xs tabular-nums text-sheet/65">{formatDate(latest.readinessDate)}</span>
@@ -617,7 +617,7 @@ function ReadinessHistory({
       </div>
 
       {loading && history.length === 0 ? (
-        <div className="grid gap-px bg-ink/10 sm:grid-cols-2 lg:grid-cols-4" aria-label="กำลังโหลดประวัติ readiness">
+        <div className="grid gap-px bg-ink/10 sm:grid-cols-2 xl:grid-cols-4" aria-label="กำลังโหลดประวัติ readiness">
           {[0, 1, 2, 3].map((item) => (
             <div key={item} className="grid gap-4 bg-sheet p-5">
               <div className="h-3 w-24 bg-fog" />
@@ -751,7 +751,7 @@ function DiscardDraftButton({ onDiscard }: { onDiscard: () => void }) {
       </AlertDialog.Trigger>
       <AlertDialog.Portal>
         <AlertDialog.Overlay className="fixed inset-0 z-40 bg-ink/70" />
-        <AlertDialog.Content className="fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 border border-ink bg-sheet p-6 shadow-xl outline-none">
+        <AlertDialog.Content className="fixed left-1/2 top-1/2 z-50 max-h-[90dvh] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 overflow-y-auto border border-ink bg-sheet p-6 shadow-xl outline-none">
           <AlertDialog.Title className="font-display text-xl font-semibold text-balance">ยกเลิกข้อมูลที่กำลังตรวจ?</AlertDialog.Title>
           <AlertDialog.Description className="mt-3 text-sm leading-6 text-pretty text-ink/60">ค่าที่แก้ในฟอร์มนี้จะหาย แต่ภาพที่อัปโหลดแล้วอาจยังอยู่ใน private storage เพื่อให้ระบบติดตามสถานะการอ่านภาพ</AlertDialog.Description>
           <div className="mt-6 flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">

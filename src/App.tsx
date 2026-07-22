@@ -427,7 +427,8 @@ function App() {
 
   function handleNavigate(nextView: View) {
     setView(nextView);
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    window.scrollTo({ top: 0, behavior: reduceMotion ? "auto" : "smooth" });
   }
 
   function reportSaveError(error: unknown) {
@@ -446,7 +447,7 @@ function App() {
     <div className="min-h-dvh bg-paper text-ink lg:grid lg:grid-cols-[17rem_minmax(0,1fr)]">
       <Sidebar currentView={view} onNavigate={handleNavigate} />
 
-      <main className="min-w-0 pb-28 lg:pb-10">
+      <main className="min-w-0 pb-[calc(7rem+env(safe-area-inset-bottom))] lg:pb-10">
         <header className="flex items-center justify-between border-b border-ink/15 px-5 py-4 sm:px-8 lg:px-10">
           <div>
             <p className="font-display text-xs font-semibold uppercase text-ink/50">Road to Bangsaen21</p>
@@ -525,19 +526,19 @@ function AuthScreen({ onSignIn }: { onSignIn: (email: string) => Promise<void> }
 
   return (
     <main className="grid min-h-dvh bg-paper text-ink lg:grid-cols-[minmax(0,1.1fr)_minmax(22rem,0.9fr)]">
-      <section className="paper-grid flex min-h-80 flex-col justify-between border-b border-ink p-7 sm:p-12 lg:min-h-dvh lg:border-b-0 lg:border-r lg:p-16">
+      <section className="paper-grid order-2 flex flex-col justify-between border-t border-ink p-5 sm:p-10 lg:order-none lg:min-h-dvh lg:border-r lg:border-t-0 lg:p-16">
         <div className="flex items-center gap-3">
           <div className="grid size-11 place-items-center bg-coral"><Footprints aria-hidden="true" className="size-5" /></div>
           <div><p className="font-display text-xl font-semibold">SUB/2</p><p className="text-xs text-ink/50">Personal run lab</p></div>
         </div>
-        <div className="max-w-3xl py-16">
+        <div className="max-w-3xl py-8 sm:py-12 lg:py-16">
           <p className="font-display text-xs font-semibold uppercase text-coral">Road to Bangsaen21</p>
-          <h1 className="mt-5 font-display text-5xl font-semibold text-balance sm:text-7xl">ข้อมูลการซ้อมอยู่กับคุณทุกอุปกรณ์</h1>
+          <h1 className="mt-5 font-display text-4xl font-semibold text-balance sm:text-6xl lg:text-7xl">ข้อมูลการซ้อมอยู่กับคุณทุกอุปกรณ์</h1>
           <p className="mt-6 max-w-xl text-base leading-7 text-pretty text-ink/60">เข้าสู่ระบบด้วยลิงก์ทางอีเมล เพื่อบันทึก Threshold, check-in และไฟล์กิจกรรมลงพื้นที่ส่วนตัวบน Supabase</p>
         </div>
         <p className="text-sm text-ink/45">Vercel · Supabase Auth · Private Storage</p>
       </section>
-      <section className="grid place-items-center bg-ink p-6 text-sheet sm:p-12">
+      <section className="order-1 grid min-h-dvh place-items-center bg-ink p-6 text-sheet sm:p-10 lg:order-none lg:min-h-0 lg:p-12">
         <div className="w-full max-w-md">
           <Database aria-hidden="true" className="size-8 text-coral" />
           <h2 className="mt-6 font-display text-3xl font-semibold text-balance">เข้าสู่ Run Lab</h2>
@@ -545,13 +546,13 @@ function AuthScreen({ onSignIn }: { onSignIn: (email: string) => Promise<void> }
           {sent ? (
             <div className="mt-8 border border-coral bg-coral p-5 text-ink" role="status">
               <p className="font-display font-semibold">ส่งลิงก์แล้ว</p>
-              <p className="mt-1 text-sm text-pretty">เปิดอีเมลของ {email} แล้วกดลิงก์เพื่อกลับมาที่แอป</p>
+              <p className="mt-1 break-words text-sm text-pretty">เปิดอีเมลของ {email} แล้วกดลิงก์เพื่อกลับมาที่แอป</p>
               <button type="button" onClick={() => setSent(false)} className="mt-4 min-h-11 text-sm font-semibold underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ink">ใช้อีเมลอื่น</button>
             </div>
           ) : (
             <form onSubmit={handleSubmit} className="mt-8 grid gap-4">
-              <label className="grid gap-2 text-sm font-medium">อีเมล<input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} className="min-h-12 border border-sheet/25 bg-transparent px-3 text-base outline-none focus:border-sheet focus:ring-2 focus:ring-coral" placeholder="you@example.com" /></label>
-              {error && <p role="alert" className="border-l-4 border-coral bg-sheet/10 px-4 py-3 text-sm text-sheet">{error}</p>}
+              <label className="grid gap-2 text-sm font-medium">อีเมล<input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} aria-invalid={Boolean(error)} aria-describedby={error ? "auth-email-error" : undefined} className="min-h-12 border border-sheet/25 bg-transparent px-3 text-base outline-none focus:border-sheet focus:ring-2 focus:ring-coral" placeholder="you@example.com" /></label>
+              {error && <p id="auth-email-error" role="alert" className="break-words border-l-4 border-coral bg-sheet/10 px-4 py-3 text-sm text-sheet">{error}</p>}
               <button type="submit" disabled={submitting} className="min-h-12 bg-coral px-5 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/90 focus-visible:ring-2 focus-visible:ring-sheet disabled:cursor-not-allowed disabled:opacity-60">{submitting ? "กำลังส่ง…" : "ส่ง Magic Link"}</button>
             </form>
           )}
@@ -574,7 +575,7 @@ function CloudStatusBar({ configured, state, error }: { configured: boolean; sta
   return (
     <div className={cn("flex min-h-10 items-center gap-2 border-b px-5 py-2 text-xs sm:px-8 lg:px-10", isError ? "border-coral bg-coral/10 text-ink" : "border-ink/10 bg-sheet text-ink/55")} role={isError ? "alert" : "status"}>
       <Icon aria-hidden="true" className={cn("size-4 shrink-0", configured && !isError && "text-moss")} />
-      <span className="truncate">{label}</span>
+      <span className="min-w-0 break-words">{label}</span>
     </div>
   );
 }
@@ -601,6 +602,7 @@ function Sidebar({ currentView, onNavigate }: { currentView: View; onNavigate: (
               key={item.id}
               type="button"
               onClick={() => onNavigate(item.id)}
+              aria-current={active ? "page" : undefined}
               className={cn(
                 "flex min-h-11 items-center gap-3 px-3 text-left text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-coral",
                 active ? "bg-sheet text-ink" : "text-sheet/65 hover:bg-sheet/10 hover:text-sheet",
@@ -629,8 +631,12 @@ function Sidebar({ currentView, onNavigate }: { currentView: View; onNavigate: (
 function MobileNav({ currentView, onNavigate }: { currentView: View; onNavigate: (view: View) => void }) {
   return (
     <nav
-      className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-sheet/15 bg-ink px-1 pt-2 text-sheet lg:hidden"
-      style={{ paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))" }}
+      className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-sheet/15 bg-ink pt-2 text-sheet lg:hidden"
+      style={{
+        paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))",
+        paddingLeft: "max(0.25rem, env(safe-area-inset-left))",
+        paddingRight: "max(0.25rem, env(safe-area-inset-right))",
+      }}
       aria-label="เมนูมือถือ"
     >
       {navItems.map((item) => {
@@ -641,6 +647,7 @@ function MobileNav({ currentView, onNavigate }: { currentView: View; onNavigate:
             type="button"
             key={item.id}
             onClick={() => onNavigate(item.id)}
+            aria-current={active ? "page" : undefined}
             className={cn(
               "flex min-h-12 flex-col items-center justify-center gap-1 text-xs outline-none focus-visible:ring-2 focus-visible:ring-coral",
               active ? "text-coral" : "text-sheet/55",
@@ -838,20 +845,20 @@ function TodayView({
   }
   return (
     <div className="paper-grid px-5 py-6 sm:px-8 lg:px-10 lg:py-8">
-      <section className="grid overflow-hidden border border-ink bg-sheet lg:grid-cols-[minmax(0,1.4fr)_minmax(18rem,0.6fr)]">
+      <section className="grid overflow-hidden border border-ink bg-sheet xl:grid-cols-[minmax(0,1.4fr)_minmax(18rem,0.6fr)]">
         <div className="p-6 sm:p-8 lg:p-10">
           <div className="flex flex-wrap items-center gap-2">
             <span className="bg-coral px-2.5 py-1 font-display text-xs font-semibold uppercase">{guidance.badge}</span>
             <span className="font-display text-xs font-semibold uppercase text-ink/50">{formatThaiWeekdayDate(today, { weekday: "short" })}</span>
           </div>
-          <h2 className="mt-6 max-w-2xl font-display text-4xl font-semibold text-balance sm:text-5xl lg:text-6xl">
+          <h2 className="mt-6 max-w-2xl font-display text-4xl font-semibold text-balance sm:text-5xl xl:text-6xl">
             {guidance.title}
           </h2>
           <p className="mt-5 max-w-xl text-base leading-7 text-pretty text-ink/65">
             {guidance.body}
           </p>
 
-          <div className="mt-8 grid grid-cols-3 gap-px border border-ink/20 bg-ink/20">
+          <div className="mt-8 grid grid-cols-2 gap-px border border-ink/20 bg-ink/20 sm:grid-cols-3 [&>*:last-child]:col-span-2 sm:[&>*:last-child]:col-span-1">
             {guidance.metrics.map((metric) => <Metric key={metric.label} {...metric} />)}
           </div>
         </div>
@@ -980,7 +987,7 @@ function Metric({ label, value, unit, icon: Icon }: { label: string; value: stri
         <Icon aria-hidden="true" className="hidden size-4 sm:block" />
         <span className="text-xs">{label}</span>
       </div>
-      <p className="mt-2 truncate font-display text-lg font-semibold tabular-nums sm:text-xl">{value}</p>
+      <p className="mt-2 break-words font-display text-base font-semibold leading-tight tabular-nums sm:text-xl">{value}</p>
       <p className="text-xs text-ink/45">{unit}</p>
     </div>
   );
@@ -1005,10 +1012,10 @@ function SessionRow({ session, complete, isToday = false }: { session: Session; 
       </div>
       <div className="min-w-0">
         <div className="flex items-center gap-2">
-          <p className="truncate text-sm font-semibold">{session.title}</p>
+          <p className="line-clamp-2 text-sm font-semibold">{session.title}</p>
           {isToday && <span className="shrink-0 bg-coral px-2 py-0.5 text-xs font-medium text-ink">วันนี้</span>}
         </div>
-        <p className="truncate text-sm text-ink/50">{session.detail}</p>
+        <p className="line-clamp-2 text-sm text-ink/50 sm:line-clamp-1">{session.detail}</p>
       </div>
       <div className={cn("grid size-8 place-items-center rounded-full border", complete ? "border-moss bg-moss text-sheet" : "border-ink/20 text-transparent")} aria-label={complete ? "เช็กอินแล้ว" : "ยังไม่เช็กอิน"}>
         <Check aria-hidden="true" className="size-4" />
@@ -1059,13 +1066,13 @@ function WeekendPlanner({ sessions, hyroxDay, onChange, checkIns }: { sessions: 
   const raceSession = sessions.find((session) => session.kind === "race");
   if (raceSession) {
     return (
-      <section className="mt-4 grid border border-ink bg-sheet lg:grid-cols-[minmax(0,1fr)_minmax(16rem,0.85fr)]" aria-labelledby="race-weekend-heading">
+      <section className="mt-4 grid border border-ink bg-sheet xl:grid-cols-[minmax(0,1fr)_minmax(16rem,0.85fr)]" aria-labelledby="race-weekend-heading">
         <div className="p-4 sm:p-5">
           <p className="font-display text-xs font-semibold uppercase text-coral">Race weekend · HYROX locked</p>
           <h3 id="race-weekend-heading" className="mt-2 font-display text-xl font-semibold text-balance">{raceSession.title}</h3>
           <p className="mt-1 text-sm text-ink/55">{formatThaiWeekdayDate(raceSession.plannedFor, { weekday: "short" })} · {raceSession.detail}</p>
         </div>
-        <div className="border-t border-ink bg-ink p-4 text-sheet sm:p-5 lg:border-l lg:border-t-0">
+        <div className="border-t border-ink bg-ink p-4 text-sheet sm:p-5 xl:border-l xl:border-t-0">
           <p className="font-display text-xs font-semibold uppercase text-coral">Safety override</p>
           <p className="mt-2 text-sm leading-6 text-pretty text-sheet/70">ระบบพัก HYROX ในสัปดาห์แข่ง เพื่อไม่วาง hard stimulus ทับวัน race หรือวันฟื้นตัว</p>
         </div>
@@ -1086,7 +1093,7 @@ function WeekendPlanner({ sessions, hyroxDay, onChange, checkIns }: { sessions: 
   ];
 
   return (
-    <section className="mt-4 grid border border-ink/20 bg-sheet lg:grid-cols-[minmax(0,1fr)_minmax(16rem,0.85fr)]" aria-labelledby="weekend-planner-heading">
+    <section className="mt-4 grid border border-ink/20 bg-sheet xl:grid-cols-[minmax(0,1fr)_minmax(16rem,0.85fr)]" aria-labelledby="weekend-planner-heading">
       <fieldset className="grid gap-3 p-4 sm:p-5">
         <legend id="weekend-planner-heading" className="px-1 font-display text-xs font-semibold uppercase text-ink/45">เลือกวัน HYROX สัปดาห์นี้</legend>
         {weekendLocked && <p id="weekend-plan-lock" className="text-xs text-ink/55">ล็อกวันแล้ว เพราะมี check-in ของสุดสัปดาห์นี้</p>}
@@ -1118,7 +1125,7 @@ function WeekendPlanner({ sessions, hyroxDay, onChange, checkIns }: { sessions: 
         </div>
       </fieldset>
 
-      <div className="border-t border-ink/20 bg-fog p-4 sm:p-5 lg:border-l lg:border-t-0" aria-live="polite">
+      <div className="border-t border-ink/20 bg-fog p-4 sm:p-5 xl:border-l xl:border-t-0" aria-live="polite">
         <div className="flex items-center gap-2 text-coral">
           <Sparkles aria-hidden="true" className="size-4" />
           <p className="font-display text-xs font-semibold uppercase">{suggestion.label}</p>
@@ -1159,7 +1166,7 @@ function RLRFFramework({ targets, hyroxDay, phaseTitle }: { targets: TrainingTar
 
   return (
     <section className="mt-10 border border-ink bg-sheet" aria-labelledby="rlrf-framework-heading">
-      <div className="grid border-b border-ink lg:grid-cols-[minmax(0,1.2fr)_minmax(20rem,0.8fr)]">
+      <div className="grid border-b border-ink xl:grid-cols-[minmax(0,1.2fr)_minmax(20rem,0.8fr)]">
         <div className="p-6 sm:p-8">
           <p className="font-display text-xs font-semibold uppercase text-coral">Run Less, Run Faster · FIRST 3+2</p>
           <h3 id="rlrf-framework-heading" className="mt-2 font-display text-3xl font-semibold text-balance">ทุก Run ต้องมีหน้าที่ แต่ HYROX ต้องนับเป็นงานหนักด้วย</h3>
@@ -1176,7 +1183,7 @@ function RLRFFramework({ targets, hyroxDay, phaseTitle }: { targets: TrainingTar
         </div>
       </div>
 
-      <div className="grid gap-px bg-ink lg:grid-cols-3">
+      <div className="grid gap-px bg-ink xl:grid-cols-3">
         {keyRuns.map((run) => (
           <article key={run.number} className="bg-sheet p-5 sm:p-6">
             <div className="flex items-center justify-between gap-3">
@@ -1254,7 +1261,7 @@ function PlanView({
   return (
     <div className="px-5 py-6 sm:px-8 lg:px-10 lg:py-8">
       <div className="max-w-6xl">
-        <div className="grid gap-6 border-b border-ink pb-8 lg:grid-cols-[minmax(0,1fr)_22rem] lg:items-end">
+        <div className="grid gap-6 border-b border-ink pb-8 xl:grid-cols-[minmax(0,1fr)_22rem] xl:items-end">
           <div>
             <p className="font-display text-xs font-semibold uppercase text-coral">22 weeks · one target</p>
             <h2 className="mt-3 max-w-3xl font-display text-4xl font-semibold text-balance sm:text-5xl">ไม่ซ้อม Sub‑2 ตั้งแต่วันแรก แต่สร้างคนที่วิ่ง Sub‑2 ได้</h2>
@@ -1264,7 +1271,7 @@ function PlanView({
 
         <div className="grid divide-y divide-ink/20 border-b border-ink/20">
           {phases.map((phase) => (
-            <div key={phase.id} className={cn("grid gap-4 py-6 sm:grid-cols-[4rem_10rem_minmax(0,1fr)_auto] sm:items-center", phase.status === "upcoming" && "text-ink/45", phase.status === "past" && "text-ink/60")}>
+            <div key={phase.id} className={cn("grid min-w-0 gap-4 py-6 md:grid-cols-[4rem_10rem_minmax(0,1fr)_auto] md:items-center", phase.status === "upcoming" && "text-ink/45", phase.status === "past" && "text-ink/60")}>
               <span className="font-display text-2xl font-semibold tabular-nums">{phase.number}</span>
               <span className="text-sm tabular-nums">{formatThaiDateRange(phase.startDate, phase.endDate, { month: "short", includeYear: false })}</span>
               <div>
@@ -1285,7 +1292,7 @@ function PlanView({
             <div><p className="font-display text-xs font-semibold uppercase text-coral">Race ladder</p><h3 id="race-ladder-heading" className="mt-1 font-display text-2xl font-semibold">สามสนาม สามหน้าที่</h3></div>
             <p className="hidden text-sm text-ink/50 sm:block">จาก benchmark → rehearsal → goal</p>
           </div>
-          <div className="mt-4 grid gap-px border border-ink bg-ink lg:grid-cols-3">
+          <div className="mt-4 grid gap-px border border-ink bg-ink xl:grid-cols-3">
             {races.map((race) => (
               <article key={race.id} className="bg-sheet p-5 sm:p-6">
                 <div className="flex items-start justify-between gap-3"><span className="bg-coral px-2 py-1 font-display text-xs font-semibold uppercase">{race.role}</span><span className="font-display text-sm font-semibold tabular-nums">{race.status === "today" ? "วันนี้" : race.status === "past" ? `ผ่านมา ${Math.abs(race.daysUntil)} วัน` : `อีก ${race.daysUntil} วัน`}</span></div>
@@ -1353,7 +1360,7 @@ function UploadView({ uploads, onUpload, cloudEnabled }: { uploads: UploadRecord
   return (
     <div className="px-5 py-6 sm:px-8 lg:px-10 lg:py-8">
       <div className="mx-auto max-w-5xl">
-        <section className="grid border border-ink bg-sheet lg:grid-cols-[minmax(0,1fr)_19rem]">
+        <section className="grid border border-ink bg-sheet xl:grid-cols-[minmax(0,1fr)_19rem]">
           <div
             className={cn("grid min-h-80 place-items-center p-6 text-center outline-none sm:p-10", dragging && "bg-fog")}
             onDragEnter={(event) => { event.preventDefault(); setDragging(true); }}
@@ -1374,7 +1381,7 @@ function UploadView({ uploads, onUpload, cloudEnabled }: { uploads: UploadRecord
               {error && <p role="alert" className="mt-4 border-l-4 border-coral bg-coral/10 px-4 py-3 text-left text-sm text-ink">{error}</p>}
             </div>
           </div>
-          <div className="border-t border-ink bg-ink p-6 text-sheet lg:border-l lg:border-t-0">
+          <div className="border-t border-ink bg-ink p-6 text-sheet xl:border-l xl:border-t-0">
             <p className="font-display text-xs font-semibold uppercase text-coral">ไม่ต้องมีไฟล์ก็เก็บได้</p>
             <ul className="mt-6 grid gap-5 text-sm text-sheet/75">
               <li className="flex gap-3"><Check aria-hidden="true" className="size-5 shrink-0 text-coral" /><span>ทำตามตารางหรือไม่</span></li>
@@ -1398,7 +1405,7 @@ function UploadView({ uploads, onUpload, cloudEnabled }: { uploads: UploadRecord
               {uploads.map((file, index) => (
                 <div key={`${file.name}-${file.uploadedAt}-${index}`} className="grid grid-cols-[2.5rem_minmax(0,1fr)_auto] items-center gap-4 py-4">
                   <div className="grid size-10 place-items-center border border-ink/20 bg-sheet"><Activity aria-hidden="true" className="size-5" /></div>
-                  <div className="min-w-0"><p className="truncate text-sm font-medium">{file.name}</p><p className="text-xs text-ink/45">{(file.size / 1024).toFixed(0)} KB</p></div>
+                  <div className="min-w-0"><p className="break-all text-sm font-medium">{file.name}</p><p className="text-xs text-ink/45">{(file.size / 1024).toFixed(0)} KB</p></div>
                   <span className="bg-moss px-2 py-1 text-xs text-sheet">{file.status === "ready" ? "พร้อมวิเคราะห์" : "เก็บบน Cloud แล้ว"}</span>
                 </div>
               ))}
@@ -1425,14 +1432,14 @@ function ProfileView({ today, metrics, onSaveThreshold, onSaveBenchmark, targets
   return (
     <div className="px-5 py-6 sm:px-8 lg:px-10 lg:py-8">
       <div className="max-w-5xl">
-        <section className="grid gap-px border border-ink bg-ink sm:grid-cols-2 lg:grid-cols-4">
-          {facts.map(([label, value]) => <div key={label} className="bg-sheet p-5"><p className="text-xs text-ink/45">{label}</p><p className="mt-2 font-display text-lg font-semibold tabular-nums">{value}</p></div>)}
+        <section className="grid grid-cols-2 gap-px border border-ink bg-ink lg:grid-cols-4">
+          {facts.map(([label, value]) => <div key={label} className="min-w-0 bg-sheet p-4 sm:p-5"><p className="text-xs text-ink/45">{label}</p><p className="mt-2 break-words font-display text-base font-semibold tabular-nums sm:text-lg">{value}</p></div>)}
         </section>
         <section className="mt-8" aria-labelledby="profile-races-heading">
           <div><p className="font-display text-xs font-semibold uppercase text-coral">2026 race calendar</p><h2 id="profile-races-heading" className="mt-1 font-display text-2xl font-semibold">สนามระหว่างทาง</h2></div>
           <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20">
             {profileRaces.map((race, index) => (
-              <div key={race.id} className="grid gap-3 py-5 sm:grid-cols-[6rem_9rem_minmax(0,1fr)_auto] sm:items-center">
+              <div key={race.id} className="grid min-w-0 gap-3 py-5 md:grid-cols-[6rem_9rem_minmax(0,1fr)_auto] md:items-center">
                 <span className="font-display text-xl font-semibold tabular-nums">{String(index + 1).padStart(2, "0")}</span>
                 <div><p className="text-sm font-medium tabular-nums">{formatThaiDate(race.date)}</p><p className="text-xs text-ink/45">{race.distance}</p></div>
                 <div><p className="font-display text-lg font-semibold">{race.name}</p><p className="text-sm text-ink/50">{race.purpose}</p></div>
@@ -1443,13 +1450,13 @@ function ProfileView({ today, metrics, onSaveThreshold, onSaveBenchmark, targets
         </section>
 
         <section className="mt-8 grid gap-6 lg:grid-cols-2">
-          <div className="border border-ink bg-sheet p-6 sm:p-8">
+          <div className="min-w-0 border border-ink bg-sheet p-6 sm:p-8">
             <p className="font-display text-xs font-semibold uppercase text-coral">Primary goal</p>
-            <h2 className="mt-3 font-display text-3xl font-semibold">Bangsaen21 Sub‑2</h2>
+            <h2 className="mt-3 break-words font-display text-3xl font-semibold">Bangsaen21 Sub‑2</h2>
             <p className="mt-2 text-sm text-ink/55">20 ธันวาคม 2026 · A Race</p>
             <div className="mt-8 flex items-end justify-between border-t border-ink/15 pt-5"><span className="text-sm">เป้าหมายเวลา</span><strong className="font-display text-3xl font-semibold tabular-nums">1:59:59</strong></div>
           </div>
-          <div className="border border-ink/20 bg-moss p-6 text-sheet sm:p-8">
+          <div className="min-w-0 border border-ink/20 bg-moss p-6 text-sheet sm:p-8">
             <div className="flex items-start justify-between gap-4">
               <div>
                 <p className="font-display text-xs font-semibold uppercase text-coral">Data freshness</p>
@@ -1469,8 +1476,8 @@ function ProfileView({ today, metrics, onSaveThreshold, onSaveBenchmark, targets
           </div>
         </section>
 
-        <section className="mt-6 grid border border-ink bg-sheet lg:grid-cols-[minmax(0,0.72fr)_minmax(0,1.28fr)]" aria-labelledby="vdot-heading">
-          <div className="border-b border-ink p-6 sm:p-8 lg:border-b-0 lg:border-r">
+        <section className="mt-6 grid border border-ink bg-sheet xl:grid-cols-[minmax(0,0.72fr)_minmax(0,1.28fr)]" aria-labelledby="vdot-heading">
+          <div className="border-b border-ink p-6 sm:p-8 xl:border-b-0 xl:border-r">
             <p className="font-display text-xs font-semibold uppercase text-coral">Performance layer</p>
             <h2 id="vdot-heading" className="mt-2 font-display text-3xl font-semibold text-balance">VDOT-style training pace</h2>
             <p className="mt-3 text-sm leading-6 text-pretty text-ink/55">คำนวณจากผลแข่งหรือ time trial ล่าสุด แยกจาก Garmin VO₂Max และ Threshold เพื่อไม่ให้เพซซ้อมคลาดเคลื่อน</p>
@@ -1707,7 +1714,7 @@ function BenchmarkDialog({ metrics, onSave, children }: { metrics: AthleteMetric
                   </AlertDialog.Trigger>
                   <AlertDialog.Portal>
                     <AlertDialog.Overlay className="fixed inset-0 z-50 bg-ink/70" />
-                    <AlertDialog.Content className="fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 border border-ink bg-sheet p-6 shadow-xl outline-none sm:p-8">
+                    <AlertDialog.Content className="fixed left-1/2 top-1/2 z-50 max-h-[90dvh] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 overflow-y-auto border border-ink bg-sheet p-6 shadow-xl outline-none sm:p-8">
                       <AlertDialog.Title className="font-display text-2xl font-semibold text-balance">ลบ benchmark นี้?</AlertDialog.Title>
                       <AlertDialog.Description className="mt-3 text-sm leading-6 text-pretty text-ink/60">VDOT-style pace จะถูกล้างออกจากโปรไฟล์บน cloud แต่ข้อมูล Threshold และ check-in จะไม่เปลี่ยน</AlertDialog.Description>
                       <div className="mt-7 grid gap-3 sm:grid-cols-2">
@@ -1801,7 +1808,7 @@ function RangeField({ label, value, min, max, hint, onChange }: { label: string;
   return (
     <label className="grid gap-2 text-sm font-medium">
       <span className="flex items-center justify-between"><span>{label}</span><strong className="font-display text-2xl font-semibold tabular-nums">{value}</strong></span>
-      <input type="range" min={min} max={max} value={value} onChange={(event) => onChange(Number(event.target.value))} className="w-full accent-coral" />
+      <input type="range" min={min} max={max} value={value} onChange={(event) => onChange(Number(event.target.value))} className="min-h-11 w-full accent-coral" />
       <span className="text-xs font-normal text-ink/45">{hint}</span>
     </label>
   );
