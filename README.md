@@ -45,6 +45,7 @@ AI_GATEWAY_API_KEY=YOUR_OPTIONAL_LOCAL_VERCEL_AI_GATEWAY_KEY
 2. เปิด SQL Editor และรัน migration ตามลำดับ หรือใช้ Supabase CLI แล้วสั่ง `supabase db push`
    - `supabase/migrations/202607220001_initial_cloud_schema.sql`
    - `supabase/migrations/202607220002_morning_readiness.sql`
+   - `supabase/migrations/202607220003_calendar_integrity.sql`
 3. ตรวจว่ามี private bucket ชื่อ `activity-files` และ `readiness-screenshots`
 4. ใน Authentication > URL Configuration เพิ่ม:
    - Site URL: production URL บน Vercel
@@ -56,6 +57,7 @@ Migration จะสร้าง:
 - `athlete_profiles` — ค่าปัจจุบันและ preference วัน HYROX
 - `threshold_snapshots` — ประวัติ Threshold แบบ append-only ผ่าน RPC
 - `workout_checkins` — RPE, sleep, pain, เวลาและระยะจริง
+- `weekly_plan_preferences` — วัน HYROX แยกตามสัปดาห์ เพื่อไม่เปลี่ยนความหมายของประวัติเดิม
 - `activity_files` — metadata ของไฟล์ใน private storage
 - `coach_ratings` — feedback เบาไป/พอดี/หนักไป
 - `coach_recommendations` — รองรับการเก็บผล rule engine หรือ AI รุ่นถัดไป
@@ -92,6 +94,8 @@ Vercel
 
 Morning Readiness ทำงานเป็น 4 ขั้น: อัปโหลดภาพ → AI ถอดเฉพาะค่าที่มองเห็น → ผู้ใช้ตรวจแก้ → บันทึกค่าที่ยืนยันแล้ว จากนั้น local safety rules จึงค่อยให้คำแนะนำโดยดูคะแนนร่วมกับพลังงาน ความล้าขา ความเครียด อาการเจ็บและอาการป่วย ภาพรองรับ JPG/PNG/WebP ขนาดต้นฉบับไม่เกิน 8 MB และ browser จะย่อเป็น WebP เมื่อทำได้
 
+ปฏิทินการฝึกยึด `Asia/Bangkok` เสมอ ไม่ขึ้นกับ timezone ของเครื่อง Session ID ประกอบด้วยวันที่จริงและชนิด workout เช่น `2026-07-22:easy` จึงเก็บเช็กอินคนละสัปดาห์แยกกัน และหน้าเว็บจะ rollover เป็นวันใหม่เมื่อข้ามเที่ยงคืนเวลาไทยหรือกลับมาโฟกัสแท็บ
+
 เมื่อยืนยันข้อมูลของวันปัจจุบัน คำแนะนำจะเข้าไปเป็น decision layer ในหน้า Today และ Plan ทันที โดยไม่เขียนทับตารางฐานถาวร หากมี pain/illness หรือ readiness ต่ำ safety rule จะมีสิทธิ์เหนือ preference feedback
 
 AI ไม่มีสิทธิ์แก้ตารางโดยตรง และค่า OCR ที่ยังไม่ยืนยันจะไม่ถูกนำไปใช้ ส่วน local coach เดิมยังเป็น deterministic safety rules + preference learning จึงยังทำงานได้แม้ AI อ่านภาพล้มเหลว การเปลี่ยนสถานะ OCR ใช้ database RPC พร้อม lease และจำกัดการเรียก AI ไม่เกิน 3 ครั้งต่อภาพ และ 12 ครั้งต่อบัญชีในช่วงเวลา 24 ชั่วโมง โดยผู้ใช้ยังยืนยันค่าที่กรอกเองได้จากทุกสถานะ ควรตั้ง spend limit ที่ AI Gateway เพิ่มอีกชั้นก่อนเปิดรับผู้ใช้ภายนอก
@@ -99,5 +103,6 @@ AI ไม่มีสิทธิ์แก้ตารางโดยตรง �
 ## ตรวจ build
 
 ```bash
+npm test
 npm run build
 ```

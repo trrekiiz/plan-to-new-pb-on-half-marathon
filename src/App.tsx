@@ -11,6 +11,7 @@ import {
   Database,
   Dumbbell,
   FileUp,
+  Flag,
   Footprints,
   Gauge,
   HeartPulse,
@@ -25,12 +26,28 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { getReadinessSuggestion, MorningReadinessView } from "./components/MorningReadinessView";
 import { useTrainingCloud } from "./hooks/useTrainingCloud";
+import {
+  differenceInIsoDateDays,
+  formatThaiDate,
+  formatThaiDateRange,
+  formatThaiWeekRange,
+  formatThaiWeekdayDate,
+  getRaceCountdowns,
+  getTrainingPhases,
+  isIsoDate,
+  millisecondsUntilBangkokDateChange,
+  startOfIsoWeek,
+  toBangkokIsoDate,
+  type IsoDate,
+  type TrainingPhase,
+} from "./lib/training-calendar";
+import { buildWeekSessions, getTodaySession, type PlannedSession } from "./lib/training-plan";
 import { cn } from "./lib/utils";
-import { emptyReadinessDraft, localDateString, type DailyReadiness } from "./types/readiness";
+import { emptyReadinessDraft, type DailyReadiness } from "./types/readiness";
 import type {
   AthleteMetrics,
   CheckIn,
@@ -41,16 +58,8 @@ import type {
 } from "./types/training";
 
 type View = "today" | "readiness" | "plan" | "upload" | "profile";
-type SessionKind = "rest" | "easy" | "hyrox" | "long";
-
-type Session = {
-  id: string;
-  day: string;
-  date: string;
-  title: string;
-  detail: string;
-  kind: SessionKind;
-};
+type Session = PlannedSession;
+type SessionKind = Session["kind"];
 
 type CoachPreferenceModel = {
   feedbackCount: number;
@@ -85,38 +94,6 @@ const defaultMetrics: AthleteMetrics = {
   weightKg: 74,
 };
 
-const weekdaySessions: Session[] = [
-  { id: "mon", day: "จ.", date: "20", title: "Recovery buffer", detail: "กันไว้สำหรับวันที่งานหนัก", kind: "rest" },
-  { id: "tue", day: "อ.", date: "21", title: "Easy run", detail: "30 นาที · HR 155–168", kind: "easy" },
-  { id: "wed", day: "พ.", date: "22", title: "Recovery run", detail: "25 นาที · เบากว่าวันอังคาร", kind: "easy" },
-  { id: "thu", day: "พฤ.", date: "23", title: "Recovery buffer", detail: "พัก หรือ mobility 10 นาที", kind: "rest" },
-  { id: "fri", day: "ศ.", date: "24", title: "Easy run", detail: "35 นาที · RPE 2–3", kind: "easy" },
-];
-
-function getSessions(hyroxDay: HyroxDay, targets: TrainingTargets): Session[] {
-  const dynamicWeekdays = weekdaySessions.map((session) => {
-    if (session.id === "tue") return { ...session, detail: `30 นาที · HR ${targets.easyHrLow}–${targets.easyHrHigh}` };
-    if (session.id === "fri") return { ...session, detail: `35 นาที · HR ${targets.easyHrLow}–${targets.easyHrHigh} · RPE 2–3` };
-    return session;
-  });
-  const weekend: Session[] = hyroxDay === "sat"
-    ? [
-        { id: "sat", day: "ส.", date: "25", title: "HYROX", detail: "16:10 · คลาส 60 นาที · วันหนักหลัก", kind: "hyrox" },
-        { id: "sun", day: "อา.", date: "26", title: "Easy long · conditional", detail: "35–45 นาที · เช็กขา 10 นาทีแรกหลัง HYROX", kind: "long" },
-      ]
-    : [
-        { id: "sat", day: "ส.", date: "25", title: "Long easy", detail: "35–45 นาที · ไม่เร่งปิดงาน", kind: "long" },
-        { id: "sun", day: "อา.", date: "26", title: "HYROX", detail: "คลาส 60 นาที · ปรับโหลดตามขาจาก Long run", kind: "hyrox" },
-      ];
-  return [...dynamicWeekdays, ...weekend];
-}
-
-const races = [
-  { date: "25 ต.ค. 2026", days: 97, name: "Saucony 10K", distance: "10.6 กม.", role: "Benchmark", purpose: "ทดสอบความเร็ว 10K" },
-  { date: "28 พ.ย. 2026", days: 131, name: "Amazing Thailand Marathon Bangkok", distance: "Half Marathon", role: "Race B", purpose: "Dress rehearsal ก่อนสนามเป้าหมาย" },
-  { date: "20 ธ.ค. 2026", days: 153, name: "Bangsaen21", distance: "21.1 กม.", role: "Race A", purpose: "เป้าหมาย Sub‑2" },
-] as const;
-
 const navItems = [
   { id: "today" as const, label: "วันนี้", icon: LayoutDashboard },
   { id: "readiness" as const, label: "เช็กเช้า", icon: Sunrise },
@@ -128,9 +105,62 @@ const navItems = [
 const sessionIcon: Record<SessionKind, typeof Activity> = {
   rest: Clock3,
   easy: Footprints,
+  quality: Zap,
   hyrox: Dumbbell,
   long: Activity,
+  race: Flag,
 };
+
+function useBangkokToday(): IsoDate {
+  const [today, setToday] = useState<IsoDate>(() => toBangkokIsoDate());
+
+  useEffect(() => {
+    let rolloverTimer = 0;
+
+    const refreshToday = () => {
+      const nextToday = toBangkokIsoDate();
+      setToday((current) => current === nextToday ? current : nextToday);
+    };
+    const armRollover = () => {
+      window.clearTimeout(rolloverTimer);
+      rolloverTimer = window.setTimeout(() => {
+        refreshToday();
+        armRollover();
+      }, millisecondsUntilBangkokDateChange() + 50);
+    };
+    const refreshAndRearm = () => {
+      refreshToday();
+      armRollover();
+    };
+    const handleVisibilityChange = () => {
+      if (!document.hidden) refreshAndRearm();
+    };
+
+    armRollover();
+    window.addEventListener("focus", refreshAndRearm);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      window.clearTimeout(rolloverTimer);
+      window.removeEventListener("focus", refreshAndRearm);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, []);
+
+  return today;
+}
+
+function bangkokNoon(isoDate: IsoDate) {
+  return new Date(`${isoDate}T12:00:00+07:00`);
+}
+
+function getPhaseWeekLabel(today: IsoDate, phase: TrainingPhase | null) {
+  if (!phase) return "นอกช่วงแผน · ตรวจตารางก่อนซ้อม";
+  const phaseWeekStart = startOfIsoWeek(phase.startDate);
+  const currentWeekStart = startOfIsoWeek(today);
+  const weekNumber = Math.floor(differenceInIsoDateDays(phaseWeekStart, currentWeekStart) / 7) + 1;
+  return `${phase.title} · week ${String(Math.max(1, weekNumber)).padStart(2, "0")}`;
+}
 
 function formatPace(totalSeconds: number) {
   const rounded = Math.round(totalSeconds);
@@ -247,14 +277,16 @@ function morningCoachFeedback(readiness: DailyReadiness, preferenceNote: string)
 
 function getLocalCoachFeedback(
   checkIns: Record<string, CheckIn>,
-  sessions: Session[],
   preference: CoachPreferenceModel,
   morningReadiness: DailyReadiness | null,
 ) {
-  const orderedSessions = sessions
-    .map((session) => ({ session, checkIn: checkIns[session.id] }))
-    .filter((entry): entry is { session: Session; checkIn: CheckIn } => Boolean(entry.checkIn));
-  const ordered = orderedSessions.map((entry) => entry.checkIn);
+  const ordered = Object.values(checkIns)
+    .filter((checkIn) => checkIn.workoutKind !== "rest")
+    .sort((left, right) => {
+      const leftTime = left.completedAt || `${left.plannedFor}T00:00:00.000Z`;
+      const rightTime = right.completedAt || `${right.plannedFor}T00:00:00.000Z`;
+      return leftTime.localeCompare(rightTime);
+    });
   const latest = ordered[ordered.length - 1];
   const recommendationId = latest?.completedAt
     ? `coach:${latest.sessionId}:${latest.completedAt}`
@@ -283,9 +315,9 @@ function getLocalCoachFeedback(
   }
 
   const sleep = Number(latest.sleep || 0);
-  const paceSamples = orderedSessions
-    .filter((entry) => entry.session.kind === "easy" || entry.session.kind === "long")
-    .map(({ checkIn: entry }) => {
+  const paceSamples = ordered
+    .filter((entry) => entry.workoutKind === "easy" || entry.workoutKind === "long")
+    .map((entry) => {
       const minutes = Number(entry.actualMinutes || 0);
       const distance = Number(entry.distanceKm || 0);
       return minutes > 0 && distance > 0 && entry.rpe <= 5 && !entry.pain ? (minutes * 60) / distance : null;
@@ -351,7 +383,7 @@ function getLocalCoachFeedback(
   return {
     recommendationId,
     title: "ตอบสนองได้ดี",
-    body: "สาม session ล่าสุดไม่พบสัญญาณที่ต้องลดโหลด แต่ช่วง Return to Run ยังเน้นความต่อเนื่องก่อนความเร็ว",
+    body: "สาม session ล่าสุดไม่พบสัญญาณที่ต้องลดโหลด แต่ระบบยังเน้นความต่อเนื่องก่อนเพิ่มความเร็ว",
     action: progressionAction,
     pace,
     confidence: Math.min(92, 60 + dataConfidence + learnedConfidence),
@@ -362,17 +394,35 @@ function getLocalCoachFeedback(
 
 function App() {
   const [view, setView] = useState<View>("today");
-  const cloud = useTrainingCloud(defaultMetrics);
+  const today = useBangkokToday();
+  const currentWeekStart = startOfIsoWeek(today);
+  const calendarNow = useMemo(() => bangkokNoon(today), [today]);
+  const cloud = useTrainingCloud(defaultMetrics, currentWeekStart);
   const { checkIns, uploads, hyroxDay, metrics, coachRatings } = cloud;
   const todayReadiness = cloud.readinessHistory.find(
-    (entry) => entry.readinessDate === localDateString(),
+    (entry) => entry.readinessDate === today,
   ) || null;
   const targets = useMemo(() => getTrainingTargets(metrics), [metrics]);
-  const sessions = useMemo(() => getSessions(hyroxDay, targets), [hyroxDay, targets]);
+  const sessions = useMemo(() => buildWeekSessions({
+    weekStart: currentWeekStart,
+    hyroxDay,
+    easyHrLow: targets.easyHrLow,
+    easyHrHigh: targets.easyHrHigh,
+  }), [currentWeekStart, hyroxDay, targets.easyHrHigh, targets.easyHrLow]);
+  const todaySession = useMemo(() => getTodaySession(sessions, calendarNow), [calendarNow, sessions]);
+  const currentPhase = useMemo(
+    () => getTrainingPhases(calendarNow).find((phase) => phase.status === "active") ?? null,
+    [calendarNow],
+  );
+  const phaseWeekLabel = getPhaseWeekLabel(today, currentPhase);
 
   const completedRuns = useMemo(
-    () => sessions.filter((session) => session.kind === "easy" || session.kind === "long").filter((session) => checkIns[session.id]).length,
+    () => sessions.filter((session) => ["easy", "long", "quality", "race"].includes(session.kind)).filter((session) => checkIns[session.id]).length,
     [checkIns, sessions],
+  );
+  const weeklyRunGoal = useMemo(
+    () => sessions.filter((session) => ["easy", "long", "quality", "race"].includes(session.kind)).length,
+    [sessions],
   );
 
   function handleNavigate(nextView: View) {
@@ -429,11 +479,11 @@ function App() {
 
         <CloudStatusBar configured={cloud.configured} state={cloud.syncState} error={cloud.cloudError} />
 
-        {view === "today" && <TodayView sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} completedRuns={completedRuns} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} coachRatings={coachRatings} onSaveCoachRating={cloud.saveCoachRating} morningReadiness={todayReadiness} onNavigate={handleNavigate} />}
+        {view === "today" && <TodayView today={today} todaySession={todaySession} phaseWeekLabel={phaseWeekLabel} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} completedRuns={completedRuns} weeklyRunGoal={weeklyRunGoal} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} coachRatings={coachRatings} onSaveCoachRating={cloud.saveCoachRating} morningReadiness={todayReadiness} onNavigate={handleNavigate} />}
         {view === "readiness" && <MorningReadinessView cloudEnabled={cloud.configured} latest={cloud.readinessHistory[0] || null} history={cloud.readinessHistory} loading={cloud.syncState === "loading"} onUpload={cloud.uploadReadinessScreenshot} onCreateManualDraft={emptyReadinessDraft} onConfirm={cloud.confirmReadiness} />}
-        {view === "plan" && <PlanView sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} morningReadiness={todayReadiness} />}
+        {view === "plan" && <PlanView today={today} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} morningReadiness={todayReadiness} />}
         {view === "upload" && <UploadView uploads={uploads} onUpload={cloud.uploadActivityFiles} cloudEnabled={cloud.configured} />}
-        {view === "profile" && <ProfileView metrics={metrics} onSaveThreshold={cloud.saveThreshold} onSaveBenchmark={cloud.saveBenchmark} targets={targets} />}
+        {view === "profile" && <ProfileView today={today} metrics={metrics} onSaveThreshold={cloud.saveThreshold} onSaveBenchmark={cloud.saveBenchmark} targets={targets} />}
       </main>
 
       <MobileNav currentView={view} onNavigate={handleNavigate} />
@@ -605,12 +655,143 @@ function MobileNav({ currentView, onNavigate }: { currentView: View; onNavigate:
   );
 }
 
+type TodayMetric = {
+  label: string;
+  value: string;
+  unit: string;
+  icon: typeof Activity;
+};
+
+function getTodayGuidance(session: Session | null, targets: TrainingTargets): {
+  badge: string;
+  title: string;
+  body: string;
+  metrics: TodayMetric[];
+  rules: string[];
+} {
+  if (!session) {
+    return {
+      badge: "ยังไม่มีเซสชัน",
+      title: "ตรวจตารางก่อนเริ่มซ้อม",
+      body: "วันนี้อยู่นอกตารางที่สร้างไว้ จึงยังไม่ควรเดางานซ้อมจากวันอื่น",
+      metrics: [
+        { label: "สถานะ", value: "รอตาราง", unit: "ไม่เดางานเอง", icon: CalendarDays },
+        { label: "ความหนัก", value: "—", unit: "RPE", icon: Gauge },
+        { label: "หัวใจ", value: "—", unit: "bpm", icon: HeartPulse },
+      ],
+      rules: [
+        "เปิดตารางเพื่อตรวจช่วงแผนและวันที่",
+        "ไม่ใช้เซสชันของเมื่อวานแทนวันนี้",
+        "หากมีอาการเจ็บให้พักและประเมินอาการก่อน",
+      ],
+    };
+  }
+
+  if (session.kind === "rest") {
+    return {
+      badge: "Recovery day",
+      title: session.title,
+      body: `${session.detail} วันพักเป็นส่วนหนึ่งของแผน ไม่ต้องชดเชยงานวิ่งจากวันอื่น`,
+      metrics: [
+        { label: "การซ้อม", value: "พัก", unit: "ตามแผน", icon: Clock3 },
+        { label: "Mobility", value: "10", unit: "นาที (ถ้าสบาย)", icon: Activity },
+        { label: "Pain check", value: "0", unit: "เป้าหมาย", icon: HeartPulse },
+      ],
+      rules: [
+        "ไม่ย้ายงานหนักมาใส่วันพักโดยอัตโนมัติ",
+        "ทำ mobility เบา ๆ ได้เมื่อไม่มีอาการเจ็บ",
+        "เดินสบายได้ แต่ไม่ต้องไล่ระยะหรือแคลอรี",
+        "ถ้ามี pain หรือ illness ให้บันทึก Morning Readiness",
+      ],
+    };
+  }
+
+  if (session.kind === "hyrox") {
+    return {
+      badge: "HYROX today",
+      title: session.title,
+      body: `${session.detail} วันนี้นับเป็น hard stimulus หลัก จึงไม่เติมงานวิ่งเร็วซ้ำ`,
+      metrics: [
+        { label: "คลาส", value: "60", unit: "นาที", icon: Dumbbell },
+        { label: "ความรู้สึก", value: "7–8", unit: "RPE", icon: Gauge },
+        { label: "งานหนัก", value: "1", unit: "ครั้งสัปดาห์นี้", icon: Zap },
+      ],
+      rules: [
+        "วอร์มอัปจนการเคลื่อนไหวลื่นก่อนเพิ่ม effort",
+        "รักษาเทคนิคเมื่อหัวใจขึ้นสูง",
+        "ไม่เติม interval หรือ tempo หลังคลาส",
+        "หยุดและเช็กอาการทันทีเมื่อมี pain เฉพาะจุด",
+      ],
+    };
+  }
+
+  if (session.kind === "race") {
+    return {
+      badge: "Race day",
+      title: session.title,
+      body: `${session.detail} วันนี้ทำตาม race plan และใช้สัญญาณร่างกายจริงเหนือเป้าตัวเลข`,
+      metrics: [
+        { label: "สถานะ", value: "แข่ง", unit: "ตาม race plan", icon: Flag },
+        { label: "ความรู้สึก", value: "คุมต้น", unit: "ไม่ไล่ตั้งแต่แรก", icon: Gauge },
+        { label: "Safety", value: "อาการ", unit: "มาก่อนเวลา", icon: HeartPulse },
+      ],
+      rules: [
+        "วอร์มอัปและออกตัวตามแผนที่เตรียมไว้",
+        "ไม่เปลี่ยนเป้าหมายจากความรู้สึกช่วงกิโลเมตรแรก",
+        "รับน้ำและพลังงานตามที่ทดลองมาแล้ว",
+        "ถ้ามีอาการผิดปกติ ให้ลด effort หรือหยุดโดยไม่ฝืนเวลา",
+      ],
+    };
+  }
+
+  if (session.kind === "quality") {
+    return {
+      badge: "Quality run today",
+      title: session.title,
+      body: `${session.detail} ทำเฉพาะเมื่อ readiness พร้อมและไม่มี pain`,
+      metrics: [
+        { label: "เป้าหมาย", value: targets.paces ? formatPace(targets.paces.threshold) : "ตาม RPE", unit: targets.paces ? "/กม. reference" : "ยังไม่มี benchmark", icon: Gauge },
+        { label: "กำลัง", value: `${Math.round(targets.easyPowerHigh * 1.08)}+`, unit: "watt reference", icon: Zap },
+        { label: "ความรู้สึก", value: "6–8", unit: "RPE", icon: HeartPulse },
+      ],
+      rules: [
+        "วอร์มอัป Easy อย่างน้อย 10–15 นาที",
+        "หยุดงานเร็วเมื่อฟอร์มเสียหรือ effort กระโดดผิดปกติ",
+        "ไม่ไล่ HR peak และไม่เติม rep นอกแผน",
+        "คูลดาวน์จนหายใจกลับมาสบาย",
+      ],
+    };
+  }
+
+  const isLong = session.kind === "long";
+  return {
+    badge: isLong ? "Long run today" : session.title === "Recovery run" ? "Recovery run today" : "Easy run today",
+    title: session.title,
+    body: `${session.detail} คุม effort ให้สบายและจบโดยยังรู้สึกว่าทำต่อได้`,
+    metrics: [
+      { label: "หัวใจ", value: `${targets.easyHrLow}–${targets.easyHrHigh}`, unit: "bpm", icon: HeartPulse },
+      { label: "กำลัง", value: `${targets.easyPowerLow}–${targets.easyPowerHigh}`, unit: "watt", icon: Zap },
+      { label: "ความรู้สึก", value: isLong ? "2–4" : "2–3", unit: "RPE", icon: Gauge },
+    ],
+    rules: [
+      "10 นาทีแรกช้ากว่าที่คิดว่าช้า",
+      "พูดเป็นประโยคยาวได้ตลอด",
+      `HR เกิน ${targets.easyHrHigh + 2} ต่อเนื่อง ให้เดิน 1 นาที`,
+      isLong ? "เช็กขาอีกครั้งก่อนต่อเวลาช่วงท้าย" : "ไม่ดูเพซและไม่เร่งปิดงาน",
+    ],
+  };
+}
+
 function TodayView({
+  today,
+  todaySession,
+  phaseWeekLabel,
   sessions,
   targets,
   hyroxDay,
   setHyroxDay,
   completedRuns,
+  weeklyRunGoal,
   checkIns,
   onSaveCheckIn,
   coachRatings,
@@ -618,11 +799,15 @@ function TodayView({
   morningReadiness,
   onNavigate,
 }: {
+  today: IsoDate;
+  todaySession: Session | null;
+  phaseWeekLabel: string;
   sessions: Session[];
   targets: TrainingTargets;
   hyroxDay: HyroxDay;
   setHyroxDay: (day: HyroxDay) => void;
   completedRuns: number;
+  weeklyRunGoal: number;
   checkIns: Record<string, CheckIn>;
   onSaveCheckIn: (sessionId: string, value: CheckIn) => Promise<void>;
   coachRatings: CoachRatingEvent[];
@@ -631,8 +816,9 @@ function TodayView({
   onNavigate: (view: View) => void;
 }) {
   const preferenceModel = useMemo(() => getCoachPreferenceModel(coachRatings), [coachRatings]);
-  const coachFeedback = getLocalCoachFeedback(checkIns, sessions, preferenceModel, morningReadiness);
+  const coachFeedback = getLocalCoachFeedback(checkIns, preferenceModel, morningReadiness);
   const currentRating = coachRatings.find((event) => event.recommendationId === coachFeedback.recommendationId)?.rating;
+  const guidance = getTodayGuidance(todaySession, targets);
 
   async function handleCoachRating(rating: CoachRating) {
     try {
@@ -655,20 +841,18 @@ function TodayView({
       <section className="grid overflow-hidden border border-ink bg-sheet lg:grid-cols-[minmax(0,1.4fr)_minmax(18rem,0.6fr)]">
         <div className="p-6 sm:p-8 lg:p-10">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="bg-coral px-2.5 py-1 font-display text-xs font-semibold uppercase">เริ่มพรุ่งนี้</span>
-            <span className="font-display text-xs font-semibold uppercase text-ink/50">อังคาร · 21 ก.ค.</span>
+            <span className="bg-coral px-2.5 py-1 font-display text-xs font-semibold uppercase">{guidance.badge}</span>
+            <span className="font-display text-xs font-semibold uppercase text-ink/50">{formatThaiWeekdayDate(today, { weekday: "short" })}</span>
           </div>
           <h2 className="mt-6 max-w-2xl font-display text-4xl font-semibold text-balance sm:text-5xl lg:text-6xl">
-            30 นาที<br />ที่ไม่ต้องเร็ว
+            {guidance.title}
           </h2>
           <p className="mt-5 max-w-xl text-base leading-7 text-pretty text-ink/65">
-            งานแรกไม่ใช่พิสูจน์ฟิตเนส แต่คือทำให้ร่างกายจำการวิ่งอีกครั้ง คุมความรู้สึกสบายและจบโดยรู้ว่ายังทำต่อได้
+            {guidance.body}
           </p>
 
           <div className="mt-8 grid grid-cols-3 gap-px border border-ink/20 bg-ink/20">
-            <Metric label="หัวใจ" value={`${targets.easyHrLow}–${targets.easyHrHigh}`} unit="bpm" icon={HeartPulse} />
-            <Metric label="กำลัง" value={`${targets.easyPowerLow}–${targets.easyPowerHigh}`} unit="watt" icon={Zap} />
-            <Metric label="ความรู้สึก" value="2–3" unit="RPE" icon={Gauge} />
+            {guidance.metrics.map((metric) => <Metric key={metric.label} {...metric} />)}
           </div>
         </div>
 
@@ -676,21 +860,27 @@ function TodayView({
           <div>
             <div className="flex items-center justify-between">
               <p className="font-display text-xs font-semibold uppercase text-coral">กติกาของวันนี้</p>
-              <span className="font-display text-xs text-sheet/40">01 / 04</span>
+              <span className="font-display text-xs tabular-nums text-sheet/40">{String(guidance.rules.length).padStart(2, "0")} ข้อ</span>
             </div>
             <ol className="mt-8 grid gap-5 text-sm">
-              <li className="flex gap-3"><span className="text-coral">01</span><span>10 นาทีแรกช้ากว่าที่คิดว่าช้า</span></li>
-              <li className="flex gap-3"><span className="text-coral">02</span><span>พูดเป็นประโยคยาวได้ตลอด</span></li>
-              <li className="flex gap-3"><span className="text-coral">03</span><span>HR เกิน {targets.easyHrHigh + 2} ต่อเนื่อง ให้เดิน 1 นาที</span></li>
-              <li className="flex gap-3"><span className="text-coral">04</span><span>ไม่ดูเพซ ไม่เร่งปิดงาน</span></li>
+              {guidance.rules.map((rule, index) => (
+                <li key={rule} className="flex gap-3"><span className="tabular-nums text-coral">{String(index + 1).padStart(2, "0")}</span><span>{rule}</span></li>
+              ))}
             </ol>
           </div>
-          <CheckInDialog session={sessions[1]} existing={checkIns.tue} onSave={(value) => onSaveCheckIn("tue", value)}>
-            <button type="button" className="mt-10 flex min-h-12 w-full items-center justify-between bg-coral px-4 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/90 focus-visible:ring-2 focus-visible:ring-sheet">
-              เช็กอินหลังวิ่ง
+          {todaySession && todaySession.kind !== "rest" ? (
+            <CheckInDialog key={todaySession.id} session={todaySession} existing={checkIns[todaySession.id]} onSave={(value) => onSaveCheckIn(todaySession.id, value)}>
+              <button type="button" className="mt-10 flex min-h-12 w-full items-center justify-between bg-coral px-4 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/90 focus-visible:ring-2 focus-visible:ring-sheet">
+                {checkIns[todaySession.id] ? "แก้ไขเช็กอินวันนี้" : "เช็กอินหลังซ้อม"}
+                <ChevronRight aria-hidden="true" className="size-5" />
+              </button>
+            </CheckInDialog>
+          ) : (
+            <button type="button" onClick={() => onNavigate("plan")} className="mt-10 flex min-h-12 w-full items-center justify-between border border-sheet/25 px-4 font-display text-sm font-semibold text-sheet outline-none hover:bg-sheet/10 focus-visible:ring-2 focus-visible:ring-coral">
+              ดูตารางสัปดาห์นี้
               <ChevronRight aria-hidden="true" className="size-5" />
             </button>
-          </CheckInDialog>
+          )}
         </div>
       </section>
 
@@ -698,7 +888,7 @@ function TodayView({
         <div>
           <div className="flex items-end justify-between gap-4">
             <div>
-              <p className="font-display text-xs font-semibold uppercase text-ink/45">Return week 01 · adaptive draft</p>
+              <p className="font-display text-xs font-semibold uppercase text-ink/45">{phaseWeekLabel} · adaptive plan</p>
               <h2 className="mt-1 font-display text-2xl font-semibold text-balance">จังหวะของสัปดาห์</h2>
             </div>
             <button type="button" onClick={() => onNavigate("plan")} className="min-h-11 text-sm font-medium underline decoration-ink/30 underline-offset-4 outline-none hover:decoration-ink focus-visible:ring-2 focus-visible:ring-coral">
@@ -706,11 +896,11 @@ function TodayView({
             </button>
           </div>
 
-          <WeekendPlanner hyroxDay={hyroxDay} onChange={setHyroxDay} checkIns={checkIns} />
+          <WeekendPlanner sessions={sessions} hyroxDay={hyroxDay} onChange={setHyroxDay} checkIns={checkIns} />
 
           <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20 bg-sheet/70">
             {sessions.map((session) => (
-              <SessionRow key={session.id} session={session} complete={Boolean(checkIns[session.id])} />
+              <SessionRow key={session.id} session={session} complete={Boolean(checkIns[session.id])} isToday={session.plannedFor === today} />
             ))}
           </div>
         </div>
@@ -774,8 +964,8 @@ function TodayView({
               </div>
               <p className="mt-2 text-xs text-sheet/40" aria-live="polite">{currentRating ? "บันทึกแล้ว · กดซ้ำเพื่อยกเลิกหรือเลือกใหม่" : "Feedback จะปรับเฉพาะ preference ไม่ข้าม Safety Rules"}</p>
             </div>
-            <p className="mt-5 text-sm text-sheet/60">เก็บข้อมูลแล้ว {completedRuns}/4 runs</p>
-            <div className="mt-3 h-1.5 bg-sheet/20"><div className="h-full bg-coral" style={{ width: `${(completedRuns / 4) * 100}%` }} /></div>
+            <p className="mt-5 text-sm text-sheet/60">เก็บข้อมูลแล้ว {completedRuns}/{weeklyRunGoal} runs</p>
+            <div className="mt-3 h-1.5 bg-sheet/20"><div className="h-full bg-coral" style={{ width: `${weeklyRunGoal ? (completedRuns / weeklyRunGoal) * 100 : 0}%` }} /></div>
           </div>
         </aside>
       </section>
@@ -796,10 +986,16 @@ function Metric({ label, value, unit, icon: Icon }: { label: string; value: stri
   );
 }
 
-function SessionRow({ session, complete }: { session: Session; complete: boolean }) {
+function SessionRow({ session, complete, isToday = false }: { session: Session; complete: boolean; isToday?: boolean }) {
   const Icon = sessionIcon[session.kind];
   return (
-    <div className="grid grid-cols-[3.5rem_minmax(0,1fr)_auto] items-center gap-3 py-4 sm:grid-cols-[4.5rem_2.5rem_minmax(0,1fr)_auto] sm:gap-4">
+    <div
+      aria-current={isToday ? "date" : undefined}
+      className={cn(
+        "grid grid-cols-[3.5rem_minmax(0,1fr)_auto] items-center gap-3 px-2 py-4 sm:grid-cols-[4.5rem_2.5rem_minmax(0,1fr)_auto] sm:gap-4",
+        isToday && "bg-coral/10",
+      )}
+    >
       <div className="text-center">
         <p className="text-xs text-ink/45">{session.day}</p>
         <p className="font-display text-xl font-semibold tabular-nums">{session.date}</p>
@@ -808,7 +1004,10 @@ function SessionRow({ session, complete }: { session: Session; complete: boolean
         <Icon aria-hidden="true" className="size-5" />
       </div>
       <div className="min-w-0">
-        <p className="truncate text-sm font-semibold">{session.title}</p>
+        <div className="flex items-center gap-2">
+          <p className="truncate text-sm font-semibold">{session.title}</p>
+          {isToday && <span className="shrink-0 bg-coral px-2 py-0.5 text-xs font-medium text-ink">วันนี้</span>}
+        </div>
         <p className="truncate text-sm text-ink/50">{session.detail}</p>
       </div>
       <div className={cn("grid size-8 place-items-center rounded-full border", complete ? "border-moss bg-moss text-sheet" : "border-ink/20 text-transparent")} aria-label={complete ? "เช็กอินแล้ว" : "ยังไม่เช็กอิน"}>
@@ -818,8 +1017,9 @@ function SessionRow({ session, complete }: { session: Session; complete: boolean
   );
 }
 
-function getWeekendSuggestion(hyroxDay: HyroxDay, checkIns: Record<string, CheckIn>) {
-  const saturdayCheckIn = checkIns.sat;
+function getWeekendSuggestion(hyroxDay: HyroxDay, checkIns: Record<string, CheckIn>, sessions: Session[]) {
+  const saturdaySession = sessions[5];
+  const saturdayCheckIn = saturdaySession ? checkIns[saturdaySession.id] : undefined;
   const needsRecovery = Boolean(saturdayCheckIn?.pain || (saturdayCheckIn && (saturdayCheckIn.rpe >= 9 || saturdayCheckIn.soreness >= 3)));
 
   if (hyroxDay === "sat") {
@@ -855,27 +1055,53 @@ function getWeekendSuggestion(hyroxDay: HyroxDay, checkIns: Record<string, Check
   };
 }
 
-function WeekendPlanner({ hyroxDay, onChange, checkIns }: { hyroxDay: HyroxDay; onChange: (day: HyroxDay) => void; checkIns: Record<string, CheckIn> }) {
-  const suggestion = getWeekendSuggestion(hyroxDay, checkIns);
+function WeekendPlanner({ sessions, hyroxDay, onChange, checkIns }: { sessions: Session[]; hyroxDay: HyroxDay; onChange: (day: HyroxDay) => void; checkIns: Record<string, CheckIn> }) {
+  const raceSession = sessions.find((session) => session.kind === "race");
+  if (raceSession) {
+    return (
+      <section className="mt-4 grid border border-ink bg-sheet lg:grid-cols-[minmax(0,1fr)_minmax(16rem,0.85fr)]" aria-labelledby="race-weekend-heading">
+        <div className="p-4 sm:p-5">
+          <p className="font-display text-xs font-semibold uppercase text-coral">Race weekend · HYROX locked</p>
+          <h3 id="race-weekend-heading" className="mt-2 font-display text-xl font-semibold text-balance">{raceSession.title}</h3>
+          <p className="mt-1 text-sm text-ink/55">{formatThaiWeekdayDate(raceSession.plannedFor, { weekday: "short" })} · {raceSession.detail}</p>
+        </div>
+        <div className="border-t border-ink bg-ink p-4 text-sheet sm:p-5 lg:border-l lg:border-t-0">
+          <p className="font-display text-xs font-semibold uppercase text-coral">Safety override</p>
+          <p className="mt-2 text-sm leading-6 text-pretty text-sheet/70">ระบบพัก HYROX ในสัปดาห์แข่ง เพื่อไม่วาง hard stimulus ทับวัน race หรือวันฟื้นตัว</p>
+        </div>
+      </section>
+    );
+  }
+
+  const suggestion = getWeekendSuggestion(hyroxDay, checkIns, sessions);
+  const saturdaySession = sessions[5];
+  const sundaySession = sessions[6];
+  const weekendLocked = Boolean(
+    (saturdaySession && checkIns[saturdaySession.id])
+    || (sundaySession && checkIns[sundaySession.id]),
+  );
   const options: Array<{ value: HyroxDay; day: string; detail: string }> = [
-    { value: "sat", day: "เสาร์", detail: "16:10 · ตัวเลือกที่ชอบ" },
-    { value: "sun", day: "อาทิตย์", detail: "สลับเมื่อจำเป็น" },
+    { value: "sat", day: "เสาร์", detail: `${saturdaySession ? formatThaiDate(saturdaySession.plannedFor, { includeYear: false }) : ""} · 16:10` },
+    { value: "sun", day: "อาทิตย์", detail: `${sundaySession ? formatThaiDate(sundaySession.plannedFor, { includeYear: false }) : ""} · คลาส 60 นาที` },
   ];
 
   return (
     <section className="mt-4 grid border border-ink/20 bg-sheet lg:grid-cols-[minmax(0,1fr)_minmax(16rem,0.85fr)]" aria-labelledby="weekend-planner-heading">
       <fieldset className="grid gap-3 p-4 sm:p-5">
         <legend id="weekend-planner-heading" className="px-1 font-display text-xs font-semibold uppercase text-ink/45">เลือกวัน HYROX สัปดาห์นี้</legend>
+        {weekendLocked && <p id="weekend-plan-lock" className="text-xs text-ink/55">ล็อกวันแล้ว เพราะมี check-in ของสุดสัปดาห์นี้</p>}
         <div className="grid gap-2 sm:grid-cols-2">
           {options.map((option) => {
             const selected = hyroxDay === option.value;
             return (
-              <label key={option.value} className={cn("relative flex min-h-16 cursor-pointer items-center justify-between gap-3 border px-4 outline-none", selected ? "border-ink bg-ink text-sheet" : "border-ink/20 bg-paper hover:bg-fog")}>
+              <label key={option.value} className={cn("relative flex min-h-16 items-center justify-between gap-3 border px-4 outline-none", selected ? "border-ink bg-ink text-sheet" : "border-ink/20 bg-paper hover:bg-fog", weekendLocked && !selected ? "cursor-not-allowed opacity-50" : "cursor-pointer")}>
                 <input
                   type="radio"
                   name="hyrox-day"
                   value={option.value}
                   checked={selected}
+                  disabled={weekendLocked && !selected}
+                  aria-describedby={weekendLocked ? "weekend-plan-lock" : undefined}
                   onChange={() => onChange(option.value)}
                   className="peer sr-only"
                 />
@@ -904,7 +1130,7 @@ function WeekendPlanner({ hyroxDay, onChange, checkIns }: { hyroxDay: HyroxDay; 
   );
 }
 
-function RLRFFramework({ targets }: { targets: TrainingTargets }) {
+function RLRFFramework({ targets, hyroxDay, phaseTitle }: { targets: TrainingTargets; hyroxDay: HyroxDay; phaseTitle: string | null }) {
   const keyRuns = [
     {
       number: "01",
@@ -922,7 +1148,7 @@ function RLRFFramework({ targets }: { targets: TrainingTargets }) {
     },
     {
       number: "03",
-      day: "อาทิตย์",
+      day: hyroxDay === "sat" ? "อาทิตย์" : "เสาร์",
       title: "Long Run",
       detail: "สร้าง endurance สำหรับ Half Marathon",
       target: targets.paces
@@ -940,11 +1166,11 @@ function RLRFFramework({ targets }: { targets: TrainingTargets }) {
           <p className="mt-3 max-w-2xl text-sm leading-6 text-pretty text-ink/55">ต้นฉบับใช้ 3 Key Runs และ aerobic cross-training 2 วัน ส่วนแผนนี้ใช้หลักเดียวกันแต่ไม่คัดลอกตาราง pace จากหนังสือ—เป้าหมายจะมาจาก benchmark และ Threshold ของคุณ</p>
         </div>
         <div className="bg-ink p-6 text-sheet sm:p-8">
-          <p className="font-display text-xs font-semibold uppercase text-coral">Current adaptation · Return phase</p>
+          <p className="font-display text-xs font-semibold uppercase text-coral">Current adaptation · {phaseTitle || "outside plan"}</p>
           <ul className="mt-4 grid gap-3 text-sm text-sheet/75">
             <li className="flex gap-3"><span className="text-coral">01</span><span>Speed และ Tempo สลับกัน ไม่ทำคู่ทุกสัปดาห์</span></li>
-            <li className="flex gap-3"><span className="text-coral">02</span><span>HYROX เสาร์นับเป็น hard stimulus ไม่ใช่ recovery cross-training</span></li>
-            <li className="flex gap-3"><span className="text-coral">03</span><span>Long Run อาทิตย์เป็น conditional ตาม check-in หลัง HYROX</span></li>
+            <li className="flex gap-3"><span className="text-coral">02</span><span>HYROX {hyroxDay === "sat" ? "เสาร์" : "อาทิตย์"} นับเป็น hard stimulus ไม่ใช่ recovery cross-training</span></li>
+            <li className="flex gap-3"><span className="text-coral">03</span><span>{hyroxDay === "sat" ? "Long Run อาทิตย์เป็น conditional ตาม check-in หลัง HYROX" : "Long Run เสาร์ต้องคุม Easy เพื่อไม่สะสมความล้าก่อน HYROX อาทิตย์"}</span></li>
             <li className="flex gap-3"><span className="text-coral">04</span><span>พุธเป็น Recovery optional และไม่ถือเป็น Key Run</span></li>
           </ul>
         </div>
@@ -999,6 +1225,7 @@ function MorningPlanDecision({ readiness }: { readiness: DailyReadiness }) {
 }
 
 function PlanView({
+  today,
   sessions,
   targets,
   hyroxDay,
@@ -1007,6 +1234,7 @@ function PlanView({
   onSaveCheckIn,
   morningReadiness,
 }: {
+  today: IsoDate;
   sessions: Session[];
   targets: TrainingTargets;
   hyroxDay: HyroxDay;
@@ -1015,16 +1243,13 @@ function PlanView({
   onSaveCheckIn: (sessionId: string, value: CheckIn) => Promise<void>;
   morningReadiness: DailyReadiness | null;
 }) {
-  const phases = [
-    { number: "01", date: "20 ก.ค.–16 ส.ค.", title: "Return to run", detail: "สร้างความสม่ำเสมอ 3 วันวิ่ง โดยไม่เจ็บ", active: true },
-    { number: "02", date: "17 ส.ค.–13 ก.ย.", title: "Aerobic base", detail: "ขยับ long run สู่ 75–90 นาที และเตรียมรับ Key Run โดยไม่เพิ่มวันหนัก", active: false },
-    { number: "03", date: "14 ก.ย.–18 ต.ค.", title: "RLRF · speed / tempo rotation", detail: "สลับ Key Run 1 และ 2 รายสัปดาห์ เพราะ HYROX นับเป็น hard stimulus", active: false },
-    { number: "04", date: "19–25 ต.ค.", title: "Saucony test week", detail: "ลดโหลดและใช้ 10.6K เป็น benchmark ไม่ใช่ A Race", active: false },
-    { number: "05", date: "26 ต.ค.–22 พ.ย.", title: "Half marathon specific", detail: "Long run, HM effort และความทนทานช่วงท้าย", active: false },
-    { number: "06", date: "23–28 พ.ย.", title: "Race B taper", detail: "ลดความล้าและใช้ ATM เป็น dress rehearsal", active: false },
-    { number: "07", date: "29 พ.ย.–6 ธ.ค.", title: "Absorb & recover", detail: "ฟื้นจาก Race B โดยรักษาความถี่แต่ลดโหลด", active: false },
-    { number: "08", date: "7–20 ธ.ค.", title: "Bangsaen sharpen + taper", detail: "จำลอง effort เนินสั้น ๆ แล้วเข้าสู่ Race A อย่างสด", active: false },
-  ];
+  const calendarNow = bangkokNoon(today);
+  const phases = getTrainingPhases(calendarNow);
+  const races = getRaceCountdowns(calendarNow);
+  const weekLabel = formatThaiWeekRange(today, { includeYear: false });
+  const activePhaseTitle = phases.find((phase) => phase.status === "active")?.title ?? null;
+  const plannedRunCount = sessions.filter((session) => ["easy", "long", "quality", "race"].includes(session.kind)).length;
+  const plannedHyroxCount = sessions.filter((session) => session.kind === "hyrox").length;
 
   return (
     <div className="px-5 py-6 sm:px-8 lg:px-10 lg:py-8">
@@ -1039,21 +1264,21 @@ function PlanView({
 
         <div className="grid divide-y divide-ink/20 border-b border-ink/20">
           {phases.map((phase) => (
-            <div key={phase.number} className={cn("grid gap-4 py-6 sm:grid-cols-[4rem_10rem_minmax(0,1fr)_auto] sm:items-center", !phase.active && "text-ink/45")}>
+            <div key={phase.id} className={cn("grid gap-4 py-6 sm:grid-cols-[4rem_10rem_minmax(0,1fr)_auto] sm:items-center", phase.status === "upcoming" && "text-ink/45", phase.status === "past" && "text-ink/60")}>
               <span className="font-display text-2xl font-semibold tabular-nums">{phase.number}</span>
-              <span className="text-sm">{phase.date}</span>
+              <span className="text-sm tabular-nums">{formatThaiDateRange(phase.startDate, phase.endDate, { month: "short", includeYear: false })}</span>
               <div>
                 <p className="font-display text-xl font-semibold">{phase.title}</p>
                 <p className="mt-1 text-sm text-pretty">{phase.detail}</p>
               </div>
-              <span className={cn("w-fit px-2.5 py-1 text-xs font-medium", phase.active ? "bg-coral text-ink" : "border border-ink/20")}>
-                {phase.active ? "กำลังฝึก" : "ล็อกอยู่"}
+              <span className={cn("w-fit px-2.5 py-1 text-xs font-medium", phase.status === "active" ? "bg-coral text-ink" : "border border-ink/20")}>
+                {phase.status === "active" ? "กำลังฝึก" : phase.status === "past" ? "ผ่านแล้ว" : "ล็อกอยู่"}
               </span>
             </div>
           ))}
         </div>
 
-        <RLRFFramework targets={targets} />
+        <RLRFFramework targets={targets} hyroxDay={hyroxDay} phaseTitle={activePhaseTitle} />
 
         <section className="mt-10" aria-labelledby="race-ladder-heading">
           <div className="flex items-end justify-between gap-4">
@@ -1062,9 +1287,9 @@ function PlanView({
           </div>
           <div className="mt-4 grid gap-px border border-ink bg-ink lg:grid-cols-3">
             {races.map((race) => (
-              <article key={race.name} className="bg-sheet p-5 sm:p-6">
-                <div className="flex items-start justify-between gap-3"><span className="bg-coral px-2 py-1 font-display text-xs font-semibold uppercase">{race.role}</span><span className="font-display text-sm font-semibold tabular-nums">อีก {race.days} วัน</span></div>
-                <p className="mt-6 text-sm text-ink/50">{race.date} · {race.distance}</p>
+              <article key={race.id} className="bg-sheet p-5 sm:p-6">
+                <div className="flex items-start justify-between gap-3"><span className="bg-coral px-2 py-1 font-display text-xs font-semibold uppercase">{race.role}</span><span className="font-display text-sm font-semibold tabular-nums">{race.status === "today" ? "วันนี้" : race.status === "past" ? `ผ่านมา ${Math.abs(race.daysUntil)} วัน` : `อีก ${race.daysUntil} วัน`}</span></div>
+                <p className="mt-6 text-sm text-ink/50">{formatThaiDate(race.date)} · {race.distance}</p>
                 <h4 className="mt-1 font-display text-xl font-semibold text-balance">{race.name}</h4>
                 <p className="mt-3 text-sm text-pretty text-ink/60">{race.purpose}</p>
               </article>
@@ -1074,16 +1299,16 @@ function PlanView({
 
         <div className="mt-10">
           <div className="flex items-end justify-between gap-4">
-            <div><p className="font-display text-xs font-semibold uppercase text-ink/45">20–26 กรกฎาคม</p><h3 className="mt-1 font-display text-2xl font-semibold">สัปดาห์นี้</h3></div>
-            <p className="text-sm text-ink/55">Run 125–135 นาที · HYROX 1 ครั้ง</p>
+            <div><p className="font-display text-xs font-semibold uppercase tabular-nums text-ink/45">{weekLabel}</p><h3 className="mt-1 font-display text-2xl font-semibold">สัปดาห์นี้</h3></div>
+            <p className="text-sm tabular-nums text-ink/55">วิ่ง {plannedRunCount} ครั้ง · {plannedHyroxCount ? `HYROX ${plannedHyroxCount} ครั้ง` : "พัก HYROX"}</p>
           </div>
           {morningReadiness && <MorningPlanDecision readiness={morningReadiness} />}
-          <WeekendPlanner hyroxDay={hyroxDay} onChange={setHyroxDay} checkIns={checkIns} />
+          <WeekendPlanner sessions={sessions} hyroxDay={hyroxDay} onChange={setHyroxDay} checkIns={checkIns} />
           <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20">
             {sessions.map((session) => (
               <div key={session.id} className="flex items-center gap-3">
-                <div className="min-w-0 flex-1"><SessionRow session={session} complete={Boolean(checkIns[session.id])} /></div>
-                {(session.kind === "easy" || session.kind === "long" || session.kind === "hyrox") && (
+                <div className="min-w-0 flex-1"><SessionRow session={session} complete={Boolean(checkIns[session.id])} isToday={session.plannedFor === today} /></div>
+                {session.kind !== "rest" && (
                   <CheckInDialog session={session} existing={checkIns[session.id]} onSave={(value) => onSaveCheckIn(session.id, value)}>
                     <button type="button" className="grid size-11 shrink-0 place-items-center border border-ink/20 bg-sheet outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral" aria-label={`เช็กอิน ${session.title}`}>
                       <Plus aria-hidden="true" className="size-5" />
@@ -1185,14 +1410,13 @@ function UploadView({ uploads, onUpload, cloudEnabled }: { uploads: UploadRecord
   );
 }
 
-function ProfileView({ metrics, onSaveThreshold, onSaveBenchmark, targets }: { metrics: AthleteMetrics; onSaveThreshold: (metrics: AthleteMetrics) => Promise<void>; onSaveBenchmark: (metrics: AthleteMetrics) => Promise<void>; targets: TrainingTargets }) {
-  const measuredDate = new Date(`${metrics.measuredAt}T00:00:00`);
-  const daysOld = Number.isNaN(measuredDate.getTime()) ? 0 : Math.max(0, Math.floor((Date.now() - measuredDate.getTime()) / 86400000));
+function ProfileView({ today, metrics, onSaveThreshold, onSaveBenchmark, targets }: { today: IsoDate; metrics: AthleteMetrics; onSaveThreshold: (metrics: AthleteMetrics) => Promise<void>; onSaveBenchmark: (metrics: AthleteMetrics) => Promise<void>; targets: TrainingTargets }) {
+  const measuredDate = isIsoDate(metrics.measuredAt) ? metrics.measuredAt : null;
+  const daysOld = measuredDate ? Math.max(0, differenceInIsoDateDays(measuredDate, today)) : 0;
   const freshnessLabel = daysOld <= 42 ? "ยังใช้เป็น baseline ได้" : "ควรทบทวนหรือทดสอบใหม่";
-  const formattedMeasuredDate = Number.isNaN(measuredDate.getTime())
-    ? metrics.measuredAt
-    : new Intl.DateTimeFormat("th-TH-u-ca-gregory", { day: "numeric", month: "short", year: "numeric" }).format(measuredDate);
+  const formattedMeasuredDate = measuredDate ? formatThaiDate(measuredDate) : metrics.measuredAt;
   const wattsPerKg = metrics.weightKg > 0 ? metrics.ltPower / metrics.weightKg : 0;
+  const profileRaces = getRaceCountdowns(bangkokNoon(today));
   const facts = [
     ["อายุ", "31 ปี"], ["เพศ", "ชาย"], ["ส่วนสูง / น้ำหนัก", `176 ซม. / ${metrics.weightKg} กก.`], ["VO₂Max", `${metrics.vo2Max}`],
     ["HRmax", `${metrics.hrMax} bpm`], ["LTHR", `${metrics.ltHr} bpm`], ["LT Pace", `${formatPace(metrics.ltPaceSeconds)} /กม.`], ["LT Power", `${metrics.ltPower} W · ${wattsPerKg.toFixed(2)} W/kg`], ["อุปกรณ์", "Forerunner 965 + HRM 600"],
@@ -1207,10 +1431,10 @@ function ProfileView({ metrics, onSaveThreshold, onSaveBenchmark, targets }: { m
         <section className="mt-8" aria-labelledby="profile-races-heading">
           <div><p className="font-display text-xs font-semibold uppercase text-coral">2026 race calendar</p><h2 id="profile-races-heading" className="mt-1 font-display text-2xl font-semibold">สนามระหว่างทาง</h2></div>
           <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20">
-            {races.map((race, index) => (
-              <div key={race.name} className="grid gap-3 py-5 sm:grid-cols-[6rem_9rem_minmax(0,1fr)_auto] sm:items-center">
+            {profileRaces.map((race, index) => (
+              <div key={race.id} className="grid gap-3 py-5 sm:grid-cols-[6rem_9rem_minmax(0,1fr)_auto] sm:items-center">
                 <span className="font-display text-xl font-semibold tabular-nums">{String(index + 1).padStart(2, "0")}</span>
-                <div><p className="text-sm font-medium">{race.date}</p><p className="text-xs text-ink/45">{race.distance}</p></div>
+                <div><p className="text-sm font-medium tabular-nums">{formatThaiDate(race.date)}</p><p className="text-xs text-ink/45">{race.distance}</p></div>
                 <div><p className="font-display text-lg font-semibold">{race.name}</p><p className="text-sm text-ink/50">{race.purpose}</p></div>
                 <span className={cn("w-fit px-2.5 py-1 text-xs font-medium", race.role === "Race A" ? "bg-coral text-ink" : "border border-ink/20")}>{race.role}</span>
               </div>
@@ -1521,7 +1745,19 @@ function CheckInDialog({ session, existing, onSave, children }: { session: Sessi
     setSaving(true);
     setError("");
     try {
-      await onSave({ sessionId: session.id, rpe, soreness, sleep, pain, note, actualMinutes, distanceKm, completedAt: new Date().toISOString() });
+      await onSave({
+        sessionId: session.id,
+        plannedFor: session.plannedFor,
+        workoutKind: session.kind,
+        rpe,
+        soreness,
+        sleep,
+        pain,
+        note,
+        actualMinutes,
+        distanceKm,
+        completedAt: new Date().toISOString(),
+      });
       setOpen(false);
       toast.success("บันทึก check‑in ขึ้น cloud แล้ว");
     } catch (nextError) {
@@ -1538,7 +1774,7 @@ function CheckInDialog({ session, existing, onSave, children }: { session: Sessi
         <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/70" />
         <Dialog.Content className="fixed left-1/2 top-1/2 z-50 max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 overflow-y-auto border border-ink bg-sheet p-6 shadow-xl outline-none sm:p-8">
           <div className="flex items-start justify-between gap-4">
-            <div><Dialog.Description className="font-display text-xs font-semibold uppercase text-coral">Post-session check‑in</Dialog.Description><Dialog.Title className="mt-1 font-display text-2xl font-semibold text-balance">{session.title}</Dialog.Title></div>
+            <div><Dialog.Description className="font-display text-xs font-semibold uppercase text-coral">Post-session check‑in · {formatThaiWeekdayDate(session.plannedFor, { weekday: "short" })}</Dialog.Description><Dialog.Title className="mt-1 font-display text-2xl font-semibold text-balance">{session.title}</Dialog.Title></div>
             <Dialog.Close className="grid size-11 shrink-0 place-items-center border border-ink/20 outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral" aria-label="ปิด"><X aria-hidden="true" className="size-5" /></Dialog.Close>
           </div>
 

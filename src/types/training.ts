@@ -1,5 +1,17 @@
+import type { IsoDate } from "../lib/training-calendar";
+
+export type WorkoutKind = "rest" | "easy" | "quality" | "hyrox" | "long" | "race";
+export type TrainingSessionId = `${IsoDate}:${WorkoutKind}`;
+
+export type WeeklyPlanPreference = {
+  weekStart: IsoDate;
+  hyroxDay: HyroxDay;
+};
+
 export type CheckIn = {
-  sessionId: string;
+  sessionId: TrainingSessionId;
+  plannedFor: IsoDate;
+  workoutKind: WorkoutKind;
   rpe: number;
   soreness: number;
   sleep: string;

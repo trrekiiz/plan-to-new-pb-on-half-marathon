@@ -1,7 +1,8 @@
 import type { Session, User } from "@supabase/supabase-js";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { prepareReadinessScreenshot } from "../lib/readiness-image";
 import { isSupabaseConfigured, supabase } from "../lib/supabase";
+import { isIsoDate as isCalendarIsoDate, type IsoDate } from "../lib/training-calendar";
 import {
   emptyReadinessDraft,
   localDateString,
@@ -15,7 +16,9 @@ import type {
   CheckIn,
   CoachRatingEvent,
   HyroxDay,
+  TrainingSessionId,
   UploadRecord,
+  WorkoutKind,
 } from "../types/training";
 
 type SyncState = "preview" | "loading" | "synced" | "saving" | "error";
@@ -23,6 +26,7 @@ type SyncState = "preview" | "loading" | "synced" | "saving" | "error";
 type ProfileRow = Record<string, unknown>;
 
 const readinessLabels = new Set<ReadinessLabel>(["poor", "low", "moderate", "high", "prime", "unknown"]);
+const workoutKinds = new Set<WorkoutKind>(["rest", "easy", "quality", "hyrox", "long", "race"]);
 
 function optionalNumber(value: unknown) {
   if (value === null || value === undefined || value === "") return undefined;
@@ -83,6 +87,37 @@ function readinessLabel(value: unknown): ReadinessLabel {
   return readinessLabels.has(value as ReadinessLabel) ? value as ReadinessLabel : "unknown";
 }
 
+function requiredWorkoutKind(value: unknown): WorkoutKind {
+  if (workoutKinds.has(value as WorkoutKind)) return value as WorkoutKind;
+  throw new Error("ข้อมูลชนิดการซ้อมบน cloud ไม่ถูกต้อง");
+}
+
+function requiredIsoDate(value: unknown, label: string): IsoDate {
+  const candidate = typeof value === "string" ? value : "";
+  if (isCalendarIsoDate(candidate)) return candidate;
+  throw new Error(`${label} บน cloud ไม่ใช่วันที่ ISO ที่ถูกต้อง`);
+}
+
+function checkInFromRow(row: Record<string, unknown>): CheckIn {
+  const plannedFor = requiredIsoDate(row.planned_for, "วันที่ซ้อม");
+  const workoutKind = requiredWorkoutKind(row.workout_kind);
+  const expectedSessionId = `${plannedFor}:${workoutKind}` as TrainingSessionId;
+
+  return {
+    sessionId: expectedSessionId,
+    plannedFor,
+    workoutKind,
+    rpe: Number(row.rpe),
+    soreness: Number(row.soreness),
+    sleep: String(row.sleep_hours ?? ""),
+    pain: Boolean(row.pain),
+    note: String(row.note || ""),
+    actualMinutes: row.actual_minutes === null ? "" : String(row.actual_minutes),
+    distanceKm: row.distance_km === null ? "" : String(row.distance_km),
+    completedAt: String(row.completed_at),
+  };
+}
+
 function nullableNumber(value: unknown) {
   return value === null || value === undefined || value === "" ? null : optionalNumber(value) ?? null;
 }
@@ -117,21 +152,19 @@ function sortReadinessHistory(entries: DailyReadiness[]) {
       || right.confirmedAt.localeCompare(left.confirmedAt));
 }
 
-function isIsoDate(value: unknown): value is string {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+function isReadinessDate(value: unknown): value is IsoDate {
+  if (typeof value !== "string" || !isCalendarIsoDate(value)) return false;
   const year = Number(value.slice(0, 4));
-  if (year < 2000 || year > 2100) return false;
-  const parsed = new Date(`${value}T00:00:00.000Z`);
-  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+  return year >= 2000 && year <= 2100;
 }
 
 function draftFromParsed(
   parsed: Partial<ParsedReadinessPayload> | null,
-  fallbackDate: string,
+  fallbackDate: IsoDate,
   importId: string,
   imageName: string,
 ): ReadinessDraft {
-  const draft = emptyReadinessDraft(isIsoDate(parsed?.capturedDate) ? parsed.capturedDate : fallbackDate);
+  const draft = emptyReadinessDraft(isReadinessDate(parsed?.capturedDate) ? parsed.capturedDate : fallbackDate);
   return {
     ...draft,
     importId,
@@ -155,7 +188,7 @@ function assertRange(label: string, value: number | null, min: number, max: numb
   }
 }
 
-export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
+export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStart: IsoDate) {
   const [session, setSession] = useState<Session | null>(null);
   const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
   const [dataReady, setDataReady] = useState(!isSupabaseConfigured);
@@ -167,6 +200,9 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
   const [metrics, setMetricsState] = useState<AthleteMetrics>(defaultMetrics);
   const [coachRatings, setCoachRatings] = useState<CoachRatingEvent[]>([]);
   const [readinessHistory, setReadinessHistory] = useState<DailyReadiness[]>([]);
+  const hyroxSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const latestHyroxMutationRef = useRef(0);
+  const optimisticHyroxDayRef = useRef<HyroxDay>("sat");
 
   useEffect(() => {
     if (!supabase) return;
@@ -193,6 +229,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
         setCoachRatings([]);
         setReadinessHistory([]);
         setMetricsState(defaultMetrics);
+        optimisticHyroxDayRef.current = "sat";
         setHyroxDayState("sat");
         setDataReady(true);
         setSyncState("synced");
@@ -229,37 +266,37 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
         profileResult = seeded;
       }
 
-      const [checkInResult, uploadResult, ratingResult, readinessResult] = await Promise.all([
+      const [checkInResult, uploadResult, ratingResult, readinessResult, weeklyPreferenceResult] = await Promise.all([
         supabase.from("workout_checkins").select("*").eq("user_id", user.id).order("completed_at"),
         supabase.from("activity_files").select("*").eq("user_id", user.id).order("uploaded_at", { ascending: false }),
         supabase.from("coach_ratings").select("*").eq("user_id", user.id).order("created_at"),
         supabase.from("daily_readiness").select("*").eq("user_id", user.id).order("readiness_date", { ascending: false }).limit(90),
+        supabase.from("weekly_plan_preferences").select("hyrox_day").eq("user_id", user.id).eq("week_start", currentWeekStart).maybeSingle(),
       ]);
 
       if (checkInResult.error) throw checkInResult.error;
       if (uploadResult.error) throw uploadResult.error;
       if (ratingResult.error) throw ratingResult.error;
       if (readinessResult.error) throw readinessResult.error;
+      if (weeklyPreferenceResult.error) throw weeklyPreferenceResult.error;
 
       const nextCheckIns = Object.fromEntries(
-        (checkInResult.data || []).map((row) => [
-          row.session_id,
-          {
-            sessionId: row.session_id,
-            rpe: row.rpe,
-            soreness: row.soreness,
-            sleep: String(row.sleep_hours ?? ""),
-            pain: row.pain,
-            note: row.note || "",
-            actualMinutes: row.actual_minutes === null ? "" : String(row.actual_minutes),
-            distanceKm: row.distance_km === null ? "" : String(row.distance_km),
-            completedAt: row.completed_at,
-          } satisfies CheckIn,
-        ]),
+        (checkInResult.data || []).map((row) => {
+          const checkIn = checkInFromRow(row as Record<string, unknown>);
+          return [checkIn.sessionId, checkIn];
+        }),
       );
 
       setMetricsState(metricsFromProfile(profileResult.data as ProfileRow, defaultMetrics));
-      setHyroxDayState(profileResult.data.hyrox_day === "sun" ? "sun" : "sat");
+      const nextHyroxDay: HyroxDay = weeklyPreferenceResult.data?.hyrox_day === "sun"
+        ? "sun"
+        : weeklyPreferenceResult.data?.hyrox_day === "sat"
+          ? "sat"
+          : profileResult.data.hyrox_day === "sun"
+            ? "sun"
+            : "sat";
+      optimisticHyroxDayRef.current = nextHyroxDay;
+      setHyroxDayState(nextHyroxDay);
       setCheckIns(nextCheckIns);
       setUploads((uploadResult.data || []).map((row) => ({
         id: row.id,
@@ -283,7 +320,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
     } finally {
       setDataReady(true);
     }
-  }, [defaultMetrics]);
+  }, [currentWeekStart, defaultMetrics]);
 
   useEffect(() => {
     if (session?.user) void loadCloudData(session.user);
@@ -318,17 +355,33 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
   }
 
   async function saveHyroxDay(day: HyroxDay) {
-    const previous = hyroxDay;
+    const previous = optimisticHyroxDayRef.current;
+    const mutationId = latestHyroxMutationRef.current + 1;
+    latestHyroxMutationRef.current = mutationId;
+    optimisticHyroxDayRef.current = day;
     setHyroxDayState(day);
     const client = supabase;
     if (!client || !session) return;
-    try {
-      await withSavingState(async () => {
-        const { error } = await client.from("athlete_profiles").update({ hyrox_day: day }).eq("user_id", session.user.id);
+
+    const queuedSave = hyroxSaveQueueRef.current
+      .catch(() => undefined)
+      .then(() => withSavingState(async () => {
+        const { error } = await client.from("weekly_plan_preferences").upsert({
+          user_id: session.user.id,
+          week_start: currentWeekStart,
+          hyrox_day: day,
+        }, { onConflict: "user_id,week_start" });
         if (error) throw error;
-      });
+      }));
+    hyroxSaveQueueRef.current = queuedSave;
+
+    try {
+      await queuedSave;
     } catch (error) {
-      setHyroxDayState(previous);
+      if (latestHyroxMutationRef.current === mutationId) {
+        optimisticHyroxDayRef.current = previous;
+        setHyroxDayState(previous);
+      }
       throw error;
     }
   }
@@ -383,6 +436,13 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
   }
 
   async function saveCheckIn(sessionId: string, checkIn: CheckIn) {
+    if (sessionId !== checkIn.sessionId) {
+      throw new Error("รหัส session ของ check-in ไม่ตรงกับตาราง");
+    }
+    if (sessionId !== `${checkIn.plannedFor}:${checkIn.workoutKind}`) {
+      throw new Error("วันที่หรือชนิดการซ้อมไม่ตรงกับรหัส session");
+    }
+
     const previous = checkIns[sessionId];
     setCheckIns((current) => ({ ...current, [sessionId]: checkIn }));
     const client = supabase;
@@ -392,6 +452,8 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
         const { error } = await client.from("workout_checkins").upsert({
           user_id: session.user.id,
           session_id: sessionId,
+          planned_for: checkIn.plannedFor,
+          workout_kind: checkIn.workoutKind,
           rpe: checkIn.rpe,
           soreness: checkIn.soreness,
           sleep_hours: checkIn.sleep ? Number(checkIn.sleep) : null,
@@ -400,7 +462,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
           actual_minutes: checkIn.actualMinutes ? Number(checkIn.actualMinutes) : null,
           distance_km: checkIn.distanceKm ? Number(checkIn.distanceKm) : null,
           completed_at: checkIn.completedAt || new Date().toISOString(),
-        }, { onConflict: "user_id,session_id" });
+        }, { onConflict: "user_id,planned_for,workout_kind" });
         if (error) throw error;
       });
     } catch (error) {
@@ -568,7 +630,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics) {
   }
 
   async function confirmReadiness(draft: ReadinessDraft) {
-    if (!isIsoDate(draft.readinessDate)) throw new Error("วันที่ Readiness ไม่ถูกต้อง");
+    if (!isReadinessDate(draft.readinessDate)) throw new Error("วันที่ Readiness ไม่ถูกต้อง");
     assertRange("Training Readiness", draft.readinessScore, 1, 100);
     assertRange("Sleep score", draft.sleepScore, 0, 100);
     assertRange("Recovery time", draft.recoveryHours, 0, 240);

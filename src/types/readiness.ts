@@ -1,3 +1,5 @@
+import { toBangkokIsoDate } from "../lib/training-calendar";
+
 export type ReadinessLabel = "poor" | "low" | "moderate" | "high" | "prime" | "unknown";
 
 export type ReadinessImportStatus = "uploaded" | "parsing" | "needs_review" | "confirmed" | "failed";
@@ -46,8 +48,7 @@ export type ParsedReadinessPayload = {
 };
 
 export function localDateString(date = new Date()) {
-  const offsetDate = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
-  return offsetDate.toISOString().slice(0, 10);
+  return toBangkokIsoDate(date);
 }
 
 export function emptyReadinessDraft(date = localDateString()): ReadinessDraft {
