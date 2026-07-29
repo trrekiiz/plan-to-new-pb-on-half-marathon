@@ -1,4 +1,5 @@
 export type ActivityFileType = "fit" | "gpx" | "tcx";
+export type ActivitySourceType = ActivityFileType | "strava";
 
 export const CURRENT_ACTIVITY_ANALYZER_VERSION = "activity-parser-v1" as const;
 
@@ -118,7 +119,7 @@ export type ActivitySummary = {
   schemaVersion: 1;
   analyzerVersion: typeof CURRENT_ACTIVITY_ANALYZER_VERSION;
   sourceSha256: string;
-  sourceFormat: ActivityFileType;
+  sourceFormat: ActivitySourceType;
   thresholds: ActivityThresholdSnapshot;
   name: string | null;
   startTime: string;
@@ -154,6 +155,7 @@ export type ActivitySummary = {
 };
 
 export type ActivityProcessingStatus = "uploaded" | "processing" | "ready" | "failed";
+export type ActivityRecordSource = "upload" | "strava";
 
 /**
  * Camel-case activity record used by the training UI. Cloud adapters map the
@@ -161,6 +163,8 @@ export type ActivityProcessingStatus = "uploaded" | "processing" | "ready" | "fa
  */
 export type ActivityRecord = {
   id: string;
+  source: ActivityRecordSource;
+  externalActivityId?: string | null;
   name: string;
   size: number;
   uploadedAt: string;

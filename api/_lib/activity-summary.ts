@@ -1,11 +1,11 @@
 import type {
   ActivityAnalysis,
   ActivityDevice,
-  ActivityFileType,
   ActivityHrDrift,
   ActivityLap,
   ActivityMetric,
   ActivitySample,
+  ActivitySourceType,
   ActivitySummary,
   ActivityThresholds,
   ActivityZone,
@@ -29,7 +29,7 @@ export type RawActivitySample = {
 };
 
 export type RawActivity = {
-  sourceFormat: ActivityFileType;
+  sourceFormat: ActivitySourceType;
   name?: string | null;
   startTime: Date;
   sport: string;

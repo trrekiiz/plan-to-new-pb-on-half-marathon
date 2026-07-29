@@ -6,6 +6,12 @@
   "functions": {
     "api/activity/process.js": {
       "maxDuration": 60
+    },
+    "api/strava/sync.ts": {
+      "maxDuration": 60
+    },
+    "api/strava/webhook.ts": {
+      "maxDuration": 60
     }
   }
 }

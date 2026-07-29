@@ -81,7 +81,7 @@ const statusPresentation: Record<ActivityProcessingStatus, StatusPresentation> =
   },
   failed: {
     label: "อ่านไม่สำเร็จ",
-    detail: "ไฟล์ยังอยู่ แต่การแปลงข้อมูลเกิดข้อผิดพลาด",
+    detail: "ข้อมูลต้นทางยังอยู่ แต่การแปลงกิจกรรมเกิดข้อผิดพลาด",
     icon: AlertTriangle,
     badgeClass: "border-coral bg-coral text-ink",
   },
@@ -242,11 +242,11 @@ function ActivityList({
   onSelect: (activityId: string) => void;
 }) {
   return (
-    <aside className="border border-ink bg-sheet" aria-label="รายการกิจกรรมที่อัปโหลด">
+    <aside className="border border-ink bg-sheet" aria-label="รายการกิจกรรม">
       <div className="flex items-end justify-between gap-4 border-b border-ink/20 p-4">
         <div>
           <p className="font-display text-xs font-semibold uppercase text-coral">Activity log</p>
-          <h2 className="mt-1 font-display text-xl font-semibold text-balance">ไฟล์ล่าสุด</h2>
+          <h2 className="mt-1 font-display text-xl font-semibold text-balance">กิจกรรมล่าสุด</h2>
         </div>
         <span className="text-sm tabular-nums text-ink/55">{activities.length}</span>
       </div>
@@ -273,6 +273,16 @@ function ActivityList({
                 <span className="line-clamp-2 break-all text-sm font-semibold">{activity.name}</span>
                 <span className={cn("mt-1 block text-xs tabular-nums text-ink/55", selected && "text-sheet/60")}>
                   {startedAt ? formatDateTime(startedAt) : formatDateTime(activity.uploadedAt)}
+                </span>
+                <span className={cn(
+                  "mt-1 block font-display text-[0.65rem] font-semibold uppercase tracking-wide text-ink/45",
+                  selected && "text-sheet/55",
+                )}>
+                  {activity.source === "strava"
+                    ? "Strava sync"
+                    : activity.fileType
+                      ? `${activity.fileType} upload`
+                      : "File upload"}
                 </span>
                 <span className="mt-2 inline-block">
                   <ActivityStatusBadge status={status} />
@@ -739,10 +749,10 @@ function DuplicateNotice() {
         </div>
         <div>
           <h3 id="duplicate-activity-heading" className="font-display text-lg font-semibold text-balance">
-            ไฟล์นี้เป็นกิจกรรมซ้ำ
+            กิจกรรมนี้ซ้ำกับข้อมูลอีกแหล่ง
           </h3>
           <p className="mt-2 text-sm leading-6 text-pretty text-ink/65">
-            แสดงข้อมูลให้ตรวจสอบได้ แต่ระบบจะไม่จับคู่ session สร้าง feedback หรือนับ training load ซ้ำกับไฟล์ต้นฉบับ
+            แสดงข้อมูลให้ตรวจสอบได้ แต่ระบบจะไม่จับคู่ session สร้าง feedback หรือนับ training load ซ้ำกับกิจกรรมต้นฉบับ
           </p>
         </div>
       </div>
@@ -900,13 +910,21 @@ function PendingActivity({
             <AlertTriangle aria-hidden="true" className="size-6" />
           </div>
           <div className="min-w-0 flex-1">
-            <h3 className="font-display text-xl font-semibold text-balance">อ่านไฟล์ไม่สำเร็จ แต่ไฟล์ต้นฉบับยังอยู่</h3>
+            <h3 className="font-display text-xl font-semibold text-balance">
+              {activity.source === "strava"
+                ? "ซิงก์กิจกรรมนี้ไม่สำเร็จ แต่ข้อมูลยังอยู่ที่ Strava"
+                : "อ่านไฟล์ไม่สำเร็จ แต่ไฟล์ต้นฉบับยังอยู่"}
+            </h3>
             <p className="mt-2 break-words text-sm leading-6 text-pretty text-ink/70">
               {activity.parseError || "Parser ไม่สามารถอ่านโครงสร้างกิจกรรมนี้ได้ ลองประมวลผลใหม่อีกครั้ง"}
             </p>
             <button type="button" onClick={onRetry} disabled={busy} className={cn(primaryButtonClass, "mt-5")}>
               {busy ? <Hourglass aria-hidden="true" className="size-5" /> : <RotateCcw aria-hidden="true" className="size-5" />}
-              {busy ? "กำลังลองใหม่…" : "ลองวิเคราะห์ไฟล์นี้ใหม่"}
+              {busy
+                ? "กำลังลองใหม่…"
+                : activity.source === "strava"
+                  ? "Sync Strava ใหม่"
+                  : "ลองวิเคราะห์ไฟล์นี้ใหม่"}
             </button>
           </div>
         </div>
@@ -977,8 +995,9 @@ function ActivityDetail({
             <p className="mt-3 text-sm tabular-nums text-ink/55">
               {startedAt ? `เริ่ม ${formatDateTime(startedAt)}` : `อัปโหลด ${formatDateTime(activity.uploadedAt)}`}
               {" · "}
-              {formatFileSize(activity.size)}
-              {activity.fileType ? ` · ${activity.fileType.toUpperCase()}` : ""}
+              {activity.source === "strava"
+                ? `Strava${activity.externalActivityId ? ` · #${activity.externalActivityId}` : ""}`
+                : `${formatFileSize(activity.size)}${activity.fileType ? ` · ${activity.fileType.toUpperCase()}` : ""}`}
             </p>
           </div>
           <ActivityStatusBadge status={status} />
@@ -1151,15 +1170,15 @@ export function ActivityCenter({
           <div className="max-w-3xl">
             <p className="font-display text-xs font-semibold uppercase text-coral">Activity center</p>
             <h2 className="mt-2 font-display text-3xl font-semibold text-balance sm:text-4xl">
-              จากไฟล์กิจกรรม สู่ข้อมูลที่ใช้ตัดสินใจ
+              จากกิจกรรมจริง สู่แผนที่ปรับตามคุณ
             </h2>
             <p className="mt-3 text-sm leading-6 text-pretty text-ink/60 sm:text-base">
-              ทุกไฟล์ต้องมีสถานะชัด อ่าน metrics ได้ จับคู่กับตาราง และสร้าง feedback จากข้อมูลจริง
+              ไม่ว่าจะมาจาก Strava หรือไฟล์ ระบบจะอ่าน metrics จับคู่ session และสร้าง feedback จากข้อมูลจริง
             </p>
           </div>
           <div className="flex flex-col items-stretch gap-2 sm:flex-row sm:items-center">
             <span className="text-xs text-ink/50">
-              {cloudEnabled ? "Private cloud · FIT / GPX / TCX" : "Preview mode · ไม่บันทึกถาวร"}
+              {cloudEnabled ? "Private cloud · Strava + FIT / GPX / TCX" : "Preview mode · ไม่บันทึกถาวร"}
             </span>
             <input
               ref={inputRef}
@@ -1216,8 +1235,8 @@ export function ActivityCenter({
                   {archiveComplete
                     ? "วิเคราะห์คลังกิจกรรมเดิมครบแล้ว"
                     : archiveFailedCount > 0
-                      ? `มี ${archiveFailedCount} ไฟล์ที่ต้องตรวจซ้ำ`
-                      : `กำลังวิเคราะห์ข้อมูลเดิมอีก ${archivePendingCount} ไฟล์`}
+                      ? `มี ${archiveFailedCount} กิจกรรมที่ต้องตรวจซ้ำ`
+                      : `กำลังวิเคราะห์ข้อมูลเดิมอีก ${archivePendingCount} กิจกรรม`}
                 </h3>
                 <p
                   className={cn(
@@ -1225,7 +1244,7 @@ export function ActivityCenter({
                     archiveComplete ? "text-sheet/70" : "text-ink/60",
                   )}
                 >
-                  ไฟล์เดิมจะถูกอ่านจาก Private cloud อัตโนมัติ ไม่ต้องอัปโหลดซ้ำ
+                  ข้อมูลเดิมจะถูกอ่านจาก Private cloud อัตโนมัติ ไม่ต้องอัปโหลดซ้ำ
                 </p>
               </div>
               <span

@@ -21,6 +21,11 @@ import {
   type ActivityRecord,
   type ActivitySummary,
 } from "../types/activity";
+import type {
+  StravaConnection,
+  StravaOperation,
+  StravaSyncResult,
+} from "../types/integrations";
 import {
   emptyReadinessDraft,
   localDateString,
@@ -68,6 +73,11 @@ const readinessLabels = new Set<ReadinessLabel>(["poor", "low", "moderate", "hig
 const workoutKinds = new Set<WorkoutKind>(["rest", "easy", "quality", "hyrox", "long", "race"]);
 const activityStatuses = new Set<ActivityProcessingStatus>(["uploaded", "processing", "ready", "failed"]);
 const activityFileTypes = new Set<ActivityFileType>(["fit", "gpx", "tcx"]);
+const stravaConnectionStatuses = new Set<StravaConnection["status"]>([
+  "connected",
+  "revoked",
+  "error",
+]);
 
 function optionalNumber(value: unknown) {
   if (value === null || value === undefined || value === "") return undefined;
@@ -122,6 +132,92 @@ function profileSeed(userId: string, metrics: AthleteMetrics) {
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : "เกิดข้อผิดพลาดระหว่างเชื่อมต่อ Supabase";
+}
+
+function stringArray(value: unknown) {
+  if (Array.isArray(value)) {
+    return value.filter((item): item is string => typeof item === "string");
+  }
+  if (typeof value === "string") {
+    return value.split(",").map((item) => item.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+function stravaConnectionFromPayload(value: unknown): StravaConnection | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  const status = stravaConnectionStatuses.has(row.status as StravaConnection["status"])
+    ? row.status as StravaConnection["status"]
+    : row.connected === true
+      ? "connected"
+      : null;
+  if (!status) return null;
+
+  const athleteId = row.athleteId ?? row.athlete_id;
+  const firstName = String(row.firstname ?? row.firstName ?? "").trim();
+  const lastName = String(row.lastname ?? row.lastName ?? "").trim();
+  const athleteName = String(
+    row.athleteName
+      ?? row.athlete_name
+      ?? [firstName, lastName].filter(Boolean).join(" ")
+      ?? "",
+  ).trim();
+  return {
+    status,
+    athleteId: athleteId === null || athleteId === undefined ? "" : String(athleteId),
+    athleteName: athleteName || "Strava athlete",
+    profileImageUrl: row.profileImageUrl
+      ? String(row.profileImageUrl)
+      : row.profile_image_url
+        ? String(row.profile_image_url)
+        : row.profile
+          ? String(row.profile)
+          : null,
+    scope: stringArray(row.scope),
+    connectedAt: row.connectedAt
+      ? String(row.connectedAt)
+      : row.connected_at
+        ? String(row.connected_at)
+        : null,
+    lastSyncedAt: row.lastSyncedAt
+      ? String(row.lastSyncedAt)
+      : row.last_synced_at
+        ? String(row.last_synced_at)
+        : null,
+    automaticSync: row.automaticSync !== false,
+  };
+}
+
+function stravaSyncResultFromPayload(value: unknown): StravaSyncResult {
+  const row = value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+  return {
+    imported: requiredNumber(row.imported, 0),
+    updated: requiredNumber(row.updated, 0),
+    deleted: requiredNumber(row.deleted, 0),
+    skipped: requiredNumber(row.skipped, 0),
+    failed: requiredNumber(row.failed, 0),
+  };
+}
+
+async function authenticatedApi(
+  path: string,
+  accessToken: string,
+  init: RequestInit = {},
+) {
+  const headers = new Headers(init.headers);
+  headers.set("Authorization", `Bearer ${accessToken}`);
+  if (init.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const response = await fetch(path, { ...init, headers });
+  const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
+  if (!response.ok) {
+    throw new Error(typeof payload.error === "string" ? payload.error : "Strava request failed");
+  }
+  return payload;
 }
 
 function readinessLabel(value: unknown): ReadinessLabel {
@@ -200,6 +296,8 @@ function activityFromRow(row: Record<string, unknown>): ActivityRecord {
 
   return {
     id: String(row.id),
+    source: "upload",
+    externalActivityId: null,
     name: String(row.original_name || "activity"),
     size: requiredNumber(row.size_bytes, 0),
     uploadedAt: String(row.uploaded_at || new Date().toISOString()),
@@ -227,6 +325,86 @@ function activityFromRow(row: Record<string, unknown>): ActivityRecord {
     autoMatchDismissedAt: row.auto_match_dismissed_at ? String(row.auto_match_dismissed_at) : null,
     duplicateOfFileId: row.duplicate_of_file_id ? String(row.duplicate_of_file_id) : null,
   };
+}
+
+function stravaActivityFromRow(row: Record<string, unknown>): ActivityRecord {
+  const summary = row.summary && typeof row.summary === "object"
+    ? row.summary as ActivitySummary
+    : null;
+  const validSummary = summary?.schemaVersion === 1
+    && summary.sourceFormat === "strava";
+  return {
+    id: String(row.id),
+    source: "strava",
+    externalActivityId: row.strava_activity_id === null || row.strava_activity_id === undefined
+      ? null
+      : String(row.strava_activity_id),
+    name: String(row.name || summary?.name || "Strava activity"),
+    size: 0,
+    uploadedAt: String(row.last_synced_at || row.created_at || row.start_date || new Date().toISOString()),
+    status: validSummary ? "ready" : "failed",
+    fileType: null,
+    processedAt: row.last_synced_at ? String(row.last_synced_at) : null,
+    analysisVersion: validSummary ? summary.analyzerVersion : null,
+    analysisRevision: validSummary ? 1 : null,
+    parseError: validSummary ? null : "Strava ส่งข้อมูลกิจกรรมมาไม่ครบ กรุณากด Sync ใหม่",
+    summary: validSummary ? summary : null,
+    linkedSessionId: row.planned_session_id ? String(row.planned_session_id) : null,
+    linkSource: row.link_source === "auto" || row.link_source === "manual" ? row.link_source : null,
+    matchConfidence: nullableNumber(row.match_confidence),
+    matchReason: row.match_reason ? String(row.match_reason) : null,
+    matchedAt: row.linked_at ? String(row.linked_at) : null,
+    autoMatchDismissedAt: row.auto_match_dismissed_at ? String(row.auto_match_dismissed_at) : null,
+    duplicateOfFileId: null,
+  };
+}
+
+function withCrossSourceDuplicates(activities: ActivityRecord[]) {
+  const uploaded = activities.filter(
+    (activity) =>
+      activity.source === "upload"
+      && activity.status === "ready"
+      && activity.summary
+      && !activity.duplicateOfFileId,
+  );
+
+  return activities.map((activity) => {
+    if (
+      activity.source !== "strava"
+      || activity.status !== "ready"
+      || !activity.summary
+      || activity.duplicateOfFileId
+    ) {
+      return activity;
+    }
+    const activityStart = Date.parse(activity.summary.startTime);
+    const activityDuration = activity.summary.elapsedSeconds || activity.summary.durationSeconds;
+    const match = uploaded.find((candidate) => {
+      if (!candidate.summary) return false;
+      const candidateStart = Date.parse(candidate.summary.startTime);
+      if (
+        !Number.isFinite(activityStart)
+        || !Number.isFinite(candidateStart)
+        || Math.abs(activityStart - candidateStart) > 90_000
+      ) {
+        return false;
+      }
+      const distanceTolerance = Math.max(
+        200,
+        Math.max(activity.summary!.distanceMeters, candidate.summary.distanceMeters) * 0.03,
+      );
+      if (
+        Math.abs(activity.summary!.distanceMeters - candidate.summary.distanceMeters)
+        > distanceTolerance
+      ) {
+        return false;
+      }
+      const candidateDuration = candidate.summary.elapsedSeconds || candidate.summary.durationSeconds;
+      const durationTolerance = Math.max(120, Math.max(activityDuration, candidateDuration) * 0.03);
+      return Math.abs(activityDuration - candidateDuration) <= durationTolerance;
+    });
+    return match ? { ...activity, duplicateOfFileId: match.id } : activity;
+  });
 }
 
 function activityAnalysisIsStale(activity: ActivityRecord, metrics: AthleteMetrics) {
@@ -393,6 +571,9 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
   const [coachRatings, setCoachRatings] = useState<CoachRatingEvent[]>([]);
   const [adaptivePlans, setAdaptivePlans] = useState<PersistedAdaptivePlan[]>([]);
   const [readinessHistory, setReadinessHistory] = useState<DailyReadiness[]>([]);
+  const [stravaConnection, setStravaConnection] = useState<StravaConnection | null>(null);
+  const [stravaOperation, setStravaOperation] = useState<StravaOperation>("idle");
+  const [stravaError, setStravaError] = useState("");
   const [backfillRetryVersion, setBackfillRetryVersion] = useState(0);
   const hyroxSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const latestHyroxMutationRef = useRef(0);
@@ -470,6 +651,9 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
         setCoachRatings([]);
         setAdaptivePlans([]);
         setReadinessHistory([]);
+        setStravaConnection(null);
+        setStravaOperation("idle");
+        setStravaError("");
         setMetricsState(defaultMetrics);
         optimisticHyroxDayRef.current = "sat";
         optimisticLockedSessionIdsRef.current = [];
@@ -495,6 +679,9 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
         setCoachRatings([]);
         setAdaptivePlans([]);
         setReadinessHistory([]);
+        setStravaConnection(null);
+        setStravaOperation("idle");
+        setStravaError("");
         setMetricsState(defaultMetrics);
         optimisticHyroxDayRef.current = "sat";
         latestLockMutationRef.current = 0;
@@ -547,6 +734,33 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
         }
       };
 
+      const loadStravaActivityRows = async () => {
+        const rows: Record<string, unknown>[] = [];
+        const seenIds = new Set<string>();
+
+        for (let from = 0; ; from += ACTIVITY_LOAD_PAGE_SIZE) {
+          if (generation !== loadGenerationRef.current) return rows;
+          const result = await client
+            .from("strava_activities")
+            .select("*")
+            .eq("user_id", user.id)
+            .is("deleted_at", null)
+            .order("start_date", { ascending: false })
+            .order("id", { ascending: false })
+            .range(from, from + ACTIVITY_LOAD_PAGE_SIZE - 1);
+          if (result.error) throw result.error;
+
+          const page = (result.data || []) as Record<string, unknown>[];
+          page.forEach((row) => {
+            const id = String(row.id);
+            if (seenIds.has(id)) return;
+            seenIds.add(id);
+            rows.push(row);
+          });
+          if (page.length < ACTIVITY_LOAD_PAGE_SIZE) return rows;
+        }
+      };
+
       let profileResult = await client
         .from("athlete_profiles")
         .select("*")
@@ -567,6 +781,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       const [
         checkInResult,
         uploadRows,
+        stravaRows,
         ratingResult,
         readinessResult,
         weeklyPreferenceResult,
@@ -574,6 +789,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       ] = await Promise.all([
         client.from("workout_checkins").select("*").eq("user_id", user.id).order("completed_at"),
         loadActivityRows(),
+        loadStravaActivityRows(),
         client.from("coach_ratings").select("*").eq("user_id", user.id).order("created_at"),
         client.from("daily_readiness").select("*").eq("user_id", user.id).order("readiness_date", { ascending: false }).limit(90),
         client.from("weekly_plan_preferences").select("hyrox_day,locked_session_ids").eq("user_id", user.id).eq("week_start", currentWeekStart).maybeSingle(),
@@ -616,7 +832,14 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       optimisticLockedSessionIdsRef.current = nextLockedSessionIds;
       setLockedSessionIds(nextLockedSessionIds);
       setCheckIns(nextCheckIns);
-      setUploads(uploadRows.map(activityFromRow));
+      setUploads(withCrossSourceDuplicates([
+        ...uploadRows.map(activityFromRow),
+        ...stravaRows.map(stravaActivityFromRow),
+      ].sort((left, right) => {
+        const leftTime = left.summary?.startTime || left.uploadedAt;
+        const rightTime = right.summary?.startTime || right.uploadedAt;
+        return rightTime.localeCompare(leftTime) || right.id.localeCompare(left.id);
+      })));
       setCoachRatings((ratingResult.data || []).map((row) => ({
         recommendationId: row.recommendation_id,
         rating: row.rating,
@@ -640,6 +863,36 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     }
   }, [currentWeekStart, defaultMetrics]);
 
+  const refreshStravaConnection = useCallback(async () => {
+    const cloudSession = session;
+    if (!cloudSession) {
+      setStravaConnection(null);
+      setStravaOperation("idle");
+      setStravaError("");
+      return null;
+    }
+    const context = mutationContextFor(cloudSession.user.id);
+    setStravaOperation("loading");
+    setStravaError("");
+    try {
+      const payload = await authenticatedApi(
+        "/api/strava/status",
+        cloudSession.access_token,
+      );
+      if (!mutationIsCurrent(context)) return null;
+      const connection = stravaConnectionFromPayload(
+        payload.connection ?? (payload.connected ? payload : null),
+      );
+      setStravaConnection(connection);
+      return connection;
+    } catch (error) {
+      if (mutationIsCurrent(context)) setStravaError(errorMessage(error));
+      return null;
+    } finally {
+      if (mutationIsCurrent(context)) setStravaOperation("idle");
+    }
+  }, [mutationContextFor, mutationIsCurrent, session]);
+
   useEffect(() => {
     if (!session?.user) return;
     const generation = loadGenerationRef.current + 1;
@@ -649,6 +902,11 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       if (loadGenerationRef.current === generation) loadGenerationRef.current += 1;
     };
   }, [loadCloudData, session?.user.id]);
+
+  useEffect(() => {
+    if (!session?.user) return;
+    void refreshStravaConnection();
+  }, [refreshStravaConnection, session?.user.id]);
 
   const withSavingState = useCallback(async (
     mutation: () => Promise<void>,
@@ -692,6 +950,93 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     if (!supabase) return;
     const { error } = await supabase.auth.signOut();
     if (error) throw error;
+  }
+
+  async function connectStrava() {
+    const cloudSession = session;
+    if (!cloudSession) throw new Error("ต้องเข้าสู่ระบบก่อนเชื่อม Strava");
+    const context = mutationContextFor(cloudSession.user.id);
+    setStravaOperation("connecting");
+    setStravaError("");
+    try {
+      const payload = await authenticatedApi(
+        "/api/strava/connect",
+        cloudSession.access_token,
+        {
+          method: "POST",
+          body: JSON.stringify({ redirectPath: "/?view=profile" }),
+        },
+      );
+      if (!mutationIsCurrent(context)) return;
+      const authorizeUrl = typeof payload.authorizeUrl === "string"
+        ? payload.authorizeUrl
+        : "";
+      const parsedUrl = new URL(authorizeUrl);
+      if (
+        parsedUrl.protocol !== "https:"
+        || parsedUrl.hostname !== "www.strava.com"
+        || parsedUrl.pathname !== "/oauth/authorize"
+      ) {
+        throw new Error("เซิร์ฟเวอร์ส่ง URL เชื่อม Strava ที่ไม่ถูกต้อง");
+      }
+      window.location.assign(parsedUrl.toString());
+    } catch (error) {
+      if (mutationIsCurrent(context)) {
+        setStravaOperation("idle");
+        setStravaError(errorMessage(error));
+      }
+      throw error;
+    }
+  }
+
+  async function syncStrava() {
+    const cloudSession = session;
+    if (!cloudSession) throw new Error("ต้องเข้าสู่ระบบก่อนซิงก์ Strava");
+    const context = mutationContextFor(cloudSession.user.id);
+    setStravaOperation("syncing");
+    setStravaError("");
+    try {
+      const payload = await authenticatedApi(
+        "/api/strava/sync",
+        cloudSession.access_token,
+        { method: "POST" },
+      );
+      if (!mutationIsCurrent(context)) return stravaSyncResultFromPayload({});
+
+      const generation = loadGenerationRef.current + 1;
+      loadGenerationRef.current = generation;
+      await loadCloudData(cloudSession.user, generation);
+      const connection = stravaConnectionFromPayload(payload.connection);
+      if (connection && mutationIsCurrent(context)) setStravaConnection(connection);
+
+      return stravaSyncResultFromPayload(payload.sync ?? payload);
+    } catch (error) {
+      if (mutationIsCurrent(context)) setStravaError(errorMessage(error));
+      throw error;
+    } finally {
+      if (mutationIsCurrent(context)) setStravaOperation("idle");
+    }
+  }
+
+  async function disconnectStrava() {
+    const cloudSession = session;
+    if (!cloudSession) throw new Error("ต้องเข้าสู่ระบบก่อนยกเลิก Strava");
+    const context = mutationContextFor(cloudSession.user.id);
+    setStravaOperation("disconnecting");
+    setStravaError("");
+    try {
+      await authenticatedApi(
+        "/api/strava/disconnect",
+        cloudSession.access_token,
+        { method: "POST" },
+      );
+      if (mutationIsCurrent(context)) setStravaConnection(null);
+    } catch (error) {
+      if (mutationIsCurrent(context)) setStravaError(errorMessage(error));
+      throw error;
+    } finally {
+      if (mutationIsCurrent(context)) setStravaOperation("idle");
+    }
   }
 
   async function saveHyroxDay(day: HyroxDay) {
@@ -892,6 +1237,9 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       // still-current analysis while this mutation is in flight.
       backfillRetriesRef.current.clear();
       setBackfillRetryVersion((current) => current + 1);
+      if (stravaConnection?.status === "connected") {
+        void syncStrava().catch(() => undefined);
+      }
     } catch (error) {
       if (mutationIsCurrent(context)) setMetricsState(previous);
       throw error;
@@ -1008,16 +1356,24 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     if (!client || !cloudSession) return null;
     const context = mutationContextFor(cloudSession.user.id);
     if (!mutationIsCurrent(context)) return null;
+    const existing = uploadsRef.current.find((activity) => activity.id === activityId);
+    const source = existing?.source ?? "upload";
     const { data, error } = await client
-      .from("activity_files")
+      .from(source === "strava" ? "strava_activities" : "activity_files")
       .select("*")
       .eq("user_id", cloudSession.user.id)
       .eq("id", activityId)
       .single();
     if (error) throw error;
     if (!mutationIsCurrent(context)) return null;
-    const activity = activityFromRow(data as Record<string, unknown>);
-    setUploads((current) => current.map((item) => item.id === activityId ? activity : item));
+    const activity = source === "strava"
+      ? stravaActivityFromRow(data as Record<string, unknown>)
+      : activityFromRow(data as Record<string, unknown>);
+    const next = withCrossSourceDuplicates(
+      uploadsRef.current.map((item) => item.id === activityId ? activity : item),
+    );
+    uploadsRef.current = next;
+    setUploads(next);
     return activity;
   }, [mutationContextFor, mutationIsCurrent, session]);
 
@@ -1027,6 +1383,11 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     if (!client || !cloudSession) throw new Error("ต้องเข้าสู่ระบบก่อนวิเคราะห์กิจกรรม");
     const context = mutationContextFor(cloudSession.user.id);
     if (!mutationIsCurrent(context)) return;
+    const existing = uploadsRef.current.find((activity) => activity.id === activityId);
+    if (existing?.source === "strava") {
+      await syncStrava();
+      return;
+    }
     if (processingActivitiesRef.current.has(activityId)) return;
 
     processingActivitiesRef.current.add(activityId);
@@ -1135,13 +1496,22 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     const previousRequest = activityLinkQueuesRef.current.get(activityId) ?? Promise.resolve();
     const request = previousRequest.catch(() => undefined).then(async () => {
       if (!mutationIsCurrent(context)) return;
-      const { data, error } = await client.rpc("set_activity_file_session", {
-        p_file_id: activityId,
-        p_planned_session_id: sessionId,
-        p_link_source: requestedSource,
-        p_match_confidence: confidence,
-        p_match_reason: reason,
-      });
+      const isStrava = previousActivity?.source === "strava";
+      const { data, error } = isStrava
+        ? await client.rpc("set_strava_activity_session", {
+            p_activity_id: activityId,
+            p_planned_session_id: sessionId,
+            p_link_source: requestedSource,
+            p_match_confidence: confidence === null ? null : Math.round(confidence),
+            p_match_reason: reason,
+          })
+        : await client.rpc("set_activity_file_session", {
+            p_file_id: activityId,
+            p_planned_session_id: sessionId,
+            p_link_source: requestedSource,
+            p_match_confidence: confidence,
+            p_match_reason: reason,
+          });
       if (error) throw error;
       if (data !== true) throw new Error("จับคู่กิจกรรมกับ session ไม่สำเร็จ");
     });
@@ -1229,6 +1599,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     if (!session || !dataReady || syncState === "saving") return;
     const now = Date.now();
     const needsAutomaticProcessing = (activity: ActivityRecord) => {
+      if (activity.source !== "upload") return false;
       if (activity.status === "uploaded" || activity.status === "failed") {
         return activityHasProcessingAttemptRemaining(activity, metrics);
       }
@@ -1319,6 +1690,8 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       setUploads((current) => [
         ...accepted.map((file): ActivityRecord => ({
           id: crypto.randomUUID(),
+          source: "upload",
+          externalActivityId: null,
           name: file.name,
           size: file.size,
           uploadedAt,
@@ -1381,6 +1754,8 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
           if (!mutationIsCurrent(context)) return;
           records.push({
             id,
+            source: "upload",
+            externalActivityId: null,
             name: file.name,
             size: file.size,
             uploadedAt,
@@ -1576,6 +1951,13 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     session,
     signInWithEmail,
     signOut,
+    connectStrava,
+    disconnectStrava,
+    refreshStravaConnection,
+    stravaConnection,
+    stravaError,
+    stravaOperation,
+    syncStrava,
     saveBenchmark,
     saveCheckIn,
     saveCoachRating,

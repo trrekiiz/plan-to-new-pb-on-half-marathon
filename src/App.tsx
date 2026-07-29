@@ -15,15 +15,18 @@ import {
   Gauge,
   HeartPulse,
   LayoutDashboard,
+  Link2,
   LoaderCircle,
   LockKeyhole,
   LogOut,
   Plus,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Sparkles,
   Sunrise,
   TrendingUp,
+  Unplug,
   UnlockKeyhole,
   UserRound,
   X,
@@ -64,6 +67,7 @@ import { buildWeekSessions, getTodaySession, type SessionPrescription } from "./
 import { cn } from "./lib/utils";
 import { emptyReadinessDraft, type DailyReadiness } from "./types/readiness";
 import type { ActivityPlannedSession, ActivityRecord } from "./types/activity";
+import type { StravaConnection, StravaOperation } from "./types/integrations";
 import type {
   AthleteMetrics,
   CheckIn,
@@ -821,6 +825,28 @@ function App() {
   );
   const phaseWeekLabel = getPhaseWeekLabel(today, currentPhase);
 
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const requestedView = url.searchParams.get("view");
+    if (requestedView && navItems.some((item) => item.id === requestedView)) {
+      setView(requestedView as View);
+    }
+
+    const stravaResult = url.searchParams.get("strava");
+    if (!stravaResult) return;
+    if (stravaResult === "connected") {
+      toast.success("เชื่อม Strava แล้ว กำลังนำเข้ากิจกรรมล่าสุด");
+      void cloud.syncStrava().catch(reportSaveError);
+    } else if (stravaResult === "denied") {
+      toast.error("ยังไม่ได้อนุญาตให้แอปอ่านกิจกรรมจาก Strava");
+    } else {
+      toast.error("เชื่อม Strava ไม่สำเร็จ กรุณาลองใหม่");
+    }
+    url.searchParams.delete("strava");
+    url.searchParams.delete("strava_error");
+    window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+  }, [cloud.syncStrava]);
+
   const completedRuns = useMemo(
     () => sessions
       .filter((session) => ["easy", "long", "quality", "race"].includes(session.kind))
@@ -942,7 +968,7 @@ function App() {
         {view === "readiness" && <MorningReadinessView cloudEnabled={cloud.configured} latest={cloud.readinessHistory[0] || null} history={cloud.readinessHistory} loading={cloud.syncState === "loading"} onUpload={cloud.uploadReadinessScreenshot} onCreateManualDraft={emptyReadinessDraft} onConfirm={cloud.confirmReadiness} />}
         {view === "plan" && <PlanView today={today} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} checkIns={checkIns} completedSessionIds={completedSessionIds} activityActualsBySession={activityActualsBySession} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} morningReadiness={todayReadiness} adaptiveProposal={reviewProposal} adaptiveDecision={reviewDecision} lockedSessionIds={new Set(cloud.lockedSessionIds)} onAdaptiveDecision={(status) => handleAdaptiveDecision(reviewProposal, status)} onToggleSessionLock={(sessionId, locked) => void cloud.setSessionLocked(sessionId, locked).catch(reportSaveError)} />}
         {view === "upload" && <ActivityCenter activities={activities} plannedSessions={activityPlannedSessions} processingIds={cloud.processingActivityIds} loading={cloud.syncState === "loading"} error={cloud.cloudError} cloudEnabled={cloud.configured} adaptiveProposal={adaptiveProposal} onOpenPlan={() => handleNavigate("plan")} onUpload={cloud.uploadActivityFiles} onProcess={cloud.processActivity} onLinkSession={cloud.linkActivityToSession} onRetry={cloud.retryActivity} />}
-        {view === "profile" && <ProfileView today={today} metrics={metrics} onSaveThreshold={cloud.saveThreshold} onSaveBenchmark={cloud.saveBenchmark} targets={targets} onSignOut={cloud.session ? () => void cloud.signOut().catch(reportSaveError) : undefined} />}
+        {view === "profile" && <ProfileView today={today} metrics={metrics} onSaveThreshold={cloud.saveThreshold} onSaveBenchmark={cloud.saveBenchmark} targets={targets} stravaConnection={cloud.stravaConnection} stravaOperation={cloud.stravaOperation} stravaError={cloud.stravaError} onConnectStrava={cloud.connectStrava} onSyncStrava={cloud.syncStrava} onDisconnectStrava={cloud.disconnectStrava} onSignOut={cloud.session ? () => void cloud.signOut().catch(reportSaveError) : undefined} />}
       </main>
 
       <MobileNav currentView={view} onNavigate={handleNavigate} />
@@ -2242,7 +2268,35 @@ function PlanView({
   );
 }
 
-function ProfileView({ today, metrics, onSaveThreshold, onSaveBenchmark, targets, onSignOut }: { today: IsoDate; metrics: AthleteMetrics; onSaveThreshold: (metrics: AthleteMetrics) => Promise<void>; onSaveBenchmark: (metrics: AthleteMetrics) => Promise<void>; targets: TrainingTargets; onSignOut?: () => void }) {
+type ProfileViewProps = {
+  today: IsoDate;
+  metrics: AthleteMetrics;
+  onSaveThreshold: (metrics: AthleteMetrics) => Promise<void>;
+  onSaveBenchmark: (metrics: AthleteMetrics) => Promise<void>;
+  targets: TrainingTargets;
+  stravaConnection: StravaConnection | null;
+  stravaOperation: StravaOperation;
+  stravaError: string;
+  onConnectStrava: () => Promise<void>;
+  onSyncStrava: () => Promise<unknown>;
+  onDisconnectStrava: () => Promise<void>;
+  onSignOut?: () => void;
+};
+
+function ProfileView({
+  today,
+  metrics,
+  onSaveThreshold,
+  onSaveBenchmark,
+  targets,
+  stravaConnection,
+  stravaOperation,
+  stravaError,
+  onConnectStrava,
+  onSyncStrava,
+  onDisconnectStrava,
+  onSignOut,
+}: ProfileViewProps) {
   const measuredDate = isIsoDate(metrics.measuredAt) ? metrics.measuredAt : null;
   const daysOld = measuredDate ? Math.max(0, differenceInIsoDateDays(measuredDate, today)) : 0;
   const freshnessLabel = daysOld <= 42 ? "ยังใช้เป็น baseline ได้" : "ควรทบทวนหรือทดสอบใหม่";
@@ -2276,6 +2330,14 @@ function ProfileView({ today, metrics, onSaveThreshold, onSaveBenchmark, targets
         <section className="grid grid-cols-2 gap-px border border-ink bg-ink lg:grid-cols-4">
           {facts.map(([label, value]) => <div key={label} className="min-w-0 bg-sheet p-4 sm:p-5"><p className="text-xs text-ink/45">{label}</p><p className="mt-2 break-words font-display text-base font-semibold tabular-nums sm:text-lg">{value}</p></div>)}
         </section>
+        <ConnectionsPanel
+          connection={stravaConnection}
+          operation={stravaOperation}
+          error={stravaError}
+          onConnect={onConnectStrava}
+          onSync={onSyncStrava}
+          onDisconnect={onDisconnectStrava}
+        />
         <section className="mt-8" aria-labelledby="profile-races-heading">
           <div><p className="font-display text-xs font-semibold uppercase text-coral">2026 race calendar</p><h2 id="profile-races-heading" className="mt-1 font-display text-2xl font-semibold">สนามระหว่างทาง</h2></div>
           <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20">
@@ -2347,6 +2409,203 @@ function ProfileView({ today, metrics, onSaveThreshold, onSaveBenchmark, targets
         </section>
       </div>
     </div>
+  );
+}
+
+function formatIntegrationTime(value: string | null) {
+  if (!value) return "ยังไม่เคยซิงก์";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "ยังไม่เคยซิงก์";
+  return new Intl.DateTimeFormat("th-TH", {
+    timeZone: "Asia/Bangkok",
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(date);
+}
+
+function ConnectionsPanel({
+  connection,
+  operation,
+  error,
+  onConnect,
+  onSync,
+  onDisconnect,
+}: {
+  connection: StravaConnection | null;
+  operation: StravaOperation;
+  error: string;
+  onConnect: () => Promise<void>;
+  onSync: () => Promise<unknown>;
+  onDisconnect: () => Promise<void>;
+}) {
+  const busy = operation !== "idle";
+  const connected = connection?.status === "connected";
+
+  async function run(action: () => Promise<unknown>, success?: string) {
+    try {
+      await action();
+      if (success) toast.success(success);
+    } catch (nextError) {
+      toast.error(nextError instanceof Error ? nextError.message : "เชื่อมต่อบริการไม่สำเร็จ");
+    }
+  }
+
+  return (
+    <section className="mt-8 border border-ink bg-sheet" aria-labelledby="connections-heading">
+      <div className="grid gap-4 border-b border-ink/20 p-5 sm:p-6 md:grid-cols-[minmax(0,1fr)_auto] md:items-end">
+        <div>
+          <p className="font-display text-xs font-semibold uppercase text-coral">Automatic data</p>
+          <h2 id="connections-heading" className="mt-1 font-display text-2xl font-semibold text-balance">
+            เชื่อมแหล่งข้อมูลการซ้อม
+          </h2>
+          <p className="mt-2 max-w-2xl text-sm leading-6 text-pretty text-ink/55">
+            ให้กิจกรรมใหม่เข้ามาวิเคราะห์และปรับตารางเอง โดยไม่ต้อง export FIT ทุกครั้ง
+          </p>
+        </div>
+        <span className="inline-flex min-h-9 w-fit items-center gap-2 border border-ink/20 px-3 text-xs font-medium">
+          <ShieldCheck aria-hidden="true" className="size-4 text-moss" />
+          Token อยู่ฝั่ง server เท่านั้น
+        </span>
+      </div>
+
+      <div className="grid gap-px bg-ink/20 lg:grid-cols-2">
+        <article className="bg-sheet p-5 sm:p-6">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-3">
+              <span className="grid size-11 shrink-0 place-items-center bg-coral text-ink">
+                <Activity aria-hidden="true" className="size-5" />
+              </span>
+              <div className="min-w-0">
+                <h3 className="font-display text-xl font-semibold">Strava</h3>
+                <p className="truncate text-xs text-ink/50">
+                  {connected ? connection.athleteName : "OAuth · Activity sync"}
+                </p>
+              </div>
+            </div>
+            <span className={cn(
+              "border px-2.5 py-1 text-xs font-medium",
+              connected
+                ? "border-moss bg-moss text-sheet"
+                : "border-ink/20 bg-fog text-ink/65",
+            )}>
+              {connected ? "เชื่อมแล้ว" : "ยังไม่เชื่อม"}
+            </span>
+          </div>
+
+          {connected ? (
+            <>
+              <dl className="mt-5 grid grid-cols-2 gap-px bg-ink/15 text-sm">
+                <div className="bg-fog p-3">
+                  <dt className="text-xs text-ink/45">Sync ล่าสุด</dt>
+                  <dd className="mt-1 font-medium tabular-nums">{formatIntegrationTime(connection.lastSyncedAt)}</dd>
+                </div>
+                <div className="bg-fog p-3">
+                  <dt className="text-xs text-ink/45">การนำเข้า</dt>
+                  <dd className="mt-1 font-medium">{connection.automaticSync ? "Webhook อัตโนมัติ" : "กด Sync เอง"}</dd>
+                </div>
+              </dl>
+              <p className="mt-4 text-sm leading-6 text-pretty text-ink/60">
+                กิจกรรมใหม่จะดึง pace, HR, power, cadence, elevation, laps และ streams เท่าที่ Strava ส่งให้
+              </p>
+              <div className="mt-5 flex flex-col gap-2 sm:flex-row">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void run(onSync, "ซิงก์กิจกรรมจาก Strava แล้ว")}
+                  className="inline-flex min-h-11 flex-1 items-center justify-center gap-2 bg-ink px-4 font-display text-sm font-semibold text-sheet outline-none hover:bg-moss focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <RefreshCw aria-hidden="true" className={cn("size-4", operation === "syncing" && "animate-spin motion-reduce:animate-none")} />
+                  {operation === "syncing" ? "กำลังซิงก์…" : "Sync now"}
+                </button>
+                <AlertDialog.Root>
+                  <AlertDialog.Trigger asChild>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      className="inline-flex min-h-11 items-center justify-center gap-2 border border-ink/25 px-4 font-display text-sm font-semibold outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <Unplug aria-hidden="true" className="size-4" />
+                      ยกเลิกการเชื่อม
+                    </button>
+                  </AlertDialog.Trigger>
+                  <AlertDialog.Portal>
+                    <AlertDialog.Overlay className="fixed inset-0 z-40 bg-ink/70" />
+                    <AlertDialog.Content className="fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 border border-ink bg-sheet p-6 shadow-xl outline-none">
+                      <AlertDialog.Title className="font-display text-2xl font-semibold text-balance">
+                        ยกเลิกการเชื่อม Strava?
+                      </AlertDialog.Title>
+                      <AlertDialog.Description className="mt-3 text-sm leading-6 text-pretty text-ink/60">
+                        ระบบจะหยุดรับกิจกรรมใหม่และเพิกถอน token แต่ข้อมูลที่วิเคราะห์แล้วจะยังอยู่ใน Training log
+                      </AlertDialog.Description>
+                      <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+                        <AlertDialog.Cancel className="min-h-11 border border-ink/25 px-4 font-display text-sm font-semibold outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral">
+                          กลับ
+                        </AlertDialog.Cancel>
+                        <AlertDialog.Action
+                          onClick={() => void run(onDisconnect, "ยกเลิกการเชื่อม Strava แล้ว")}
+                          className="min-h-11 bg-coral px-4 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/80 focus-visible:ring-2 focus-visible:ring-ink"
+                        >
+                          ยืนยันยกเลิก
+                        </AlertDialog.Action>
+                      </div>
+                    </AlertDialog.Content>
+                  </AlertDialog.Portal>
+                </AlertDialog.Root>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="mt-5 text-sm leading-6 text-pretty text-ink/60">
+                กดครั้งเดียวเพื่ออนุญาตอ่านกิจกรรมทั้งหมด รวมกิจกรรมแบบ Only You แล้วระบบจะนำเข้าประวัติช่วงล่าสุดให้
+              </p>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void run(onConnect)}
+                className="mt-5 inline-flex min-h-11 w-full items-center justify-center gap-2 bg-coral px-5 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/85 focus-visible:ring-2 focus-visible:ring-ink disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {operation === "connecting"
+                  ? <RefreshCw aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
+                  : <Link2 aria-hidden="true" className="size-4" />}
+                {operation === "connecting" ? "กำลังไป Strava…" : "Connect with Strava"}
+              </button>
+            </>
+          )}
+
+          {error && (
+            <p role="alert" className="mt-4 border-l-4 border-coral bg-coral/10 px-4 py-3 text-sm leading-6 text-pretty">
+              {error}
+            </p>
+          )}
+        </article>
+
+        <article className="bg-fog p-5 sm:p-6">
+          <div className="flex items-center gap-3">
+            <span className="grid size-11 shrink-0 place-items-center border border-ink bg-sheet">
+              <Cloud aria-hidden="true" className="size-5" />
+            </span>
+            <div>
+              <h3 className="font-display text-xl font-semibold">Garmin Connect</h3>
+              <p className="text-xs text-ink/50">เส้นทางที่ใช้ได้ตอนนี้</p>
+            </div>
+          </div>
+          <div className="mt-5 border-l-4 border-moss bg-sheet px-4 py-3">
+            <p className="font-display text-sm font-semibold">Garmin → Strava → แอปนี้</p>
+            <p className="mt-1 text-xs leading-5 text-pretty text-ink/55">
+              เปิด auto-share จาก Garmin Connect ไป Strava แล้วกิจกรรมจะเข้าระบบผ่าน webhook โดยไม่ต้องเปิดคอม
+            </p>
+          </div>
+          <p className="mt-4 text-sm leading-6 text-pretty text-ink/60">
+            Garmin API โดยตรงต้องสมัครและผ่านการอนุมัติจาก Garmin Developer Program จึงไม่ใช่ key ส่วนตัวที่เปิดใช้ได้ทันที
+          </p>
+          <p className="mt-4 border-t border-ink/15 pt-4 text-xs leading-5 text-pretty text-ink/50">
+            Training Readiness, Sleep Score และ Body Battery ไม่ได้มากับ Strava; ตอนนี้ยังใช้ภาพ Garmin หรือกรอกเช้าแยกตามเดิม
+          </p>
+        </article>
+      </div>
+    </section>
   );
 }
 
