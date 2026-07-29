@@ -39,6 +39,10 @@ import { getReadinessSuggestion, MorningReadinessView } from "./components/Morni
 import { useTrainingCloud } from "./hooks/useTrainingCloud";
 import { getActivityFeedback } from "./lib/activity-feedback";
 import {
+  AUTO_ACTIVITY_MATCH_MIN_CONFIDENCE,
+  matchActivityToSession,
+} from "./lib/activity-matching";
+import {
   appViewFromHref,
   hrefForAppView,
   hrefWithoutStravaCallback,
@@ -67,6 +71,7 @@ import {
   millisecondsUntilBangkokDateChange,
   startOfIsoWeek,
   toBangkokIsoDate,
+  TRAINING_PLAN_START_DATE,
   type IsoDate,
   type TrainingPhase,
 } from "./lib/training-calendar";
@@ -334,61 +339,6 @@ function isDuplicateActivity(activity: ActivityRecord) {
   );
 }
 
-function isSessionCompatibleWithActivity(session: Session, activity: ActivityRecord) {
-  if (!activity.summary || session.plannedFor !== activity.summary.activityDate || session.kind === "rest") {
-    return false;
-  }
-
-  const plannedKind = session.adaptation?.decision === "deintensify" ? "easy" : session.kind;
-  const activityType = `${activity.summary.sport} ${activity.summary.subSport ?? ""}`.toLowerCase();
-  if (activityType.includes("run")) {
-    return ["easy", "quality", "long", "race"].includes(plannedKind);
-  }
-  if (activityType.includes("training") || activityType.includes("cardio") || activityType.includes("fitness")) {
-    return plannedKind === "hyrox";
-  }
-  return false;
-}
-
-function getActivityMatchConfidence(session: Session, activity: ActivityRecord) {
-  if (!activity.summary) return 0;
-  const summary = activity.summary;
-  const plannedKind = session.adaptation?.decision === "deintensify" ? "easy" : session.kind;
-  const plannedMinutes = session.prescription.durationRangeMinutes
-    ? (session.prescription.durationRangeMinutes[0] + session.prescription.durationRangeMinutes[1]) / 2
-    : session.prescription.durationMinutes;
-  const actualMinutes = (summary.movingSeconds || summary.durationSeconds) / 60;
-  const durationRatio = plannedMinutes ? actualMinutes / plannedMinutes : null;
-  let confidence = 74;
-
-  if (durationRatio !== null) {
-    if (durationRatio >= 0.8 && durationRatio <= 1.25) confidence += 14;
-    else if (durationRatio >= 0.65 && durationRatio <= 1.4) confidence += 8;
-  }
-
-  const heartRateCoverage = summary.durationSeconds > 0
-    ? summary.analysis.recordedHeartRateSeconds / summary.durationSeconds
-    : 0;
-  if (plannedKind === "easy" || plannedKind === "long") {
-    if (
-      heartRateCoverage >= 0.6
-      && (summary.analysis.easyHeartRatePercent ?? 0) >= 60
-      && (summary.analysis.aboveEasyHeartRatePercent ?? 100) <= 20
-    ) confidence += 14;
-  } else if (plannedKind === "quality") {
-    if (
-      heartRateCoverage >= 0.6
-      && (summary.analysis.aboveEasyHeartRatePercent ?? 0) >= 20
-    ) confidence += 12;
-  } else if (plannedKind === "hyrox") {
-    confidence += durationRatio !== null && durationRatio >= 0.65 && durationRatio <= 1.4 ? 14 : 6;
-  } else if (plannedKind === "race") {
-    confidence += 10;
-  }
-
-  return Math.min(98, confidence);
-}
-
 function attachActivityInsights(
   uploads: readonly ActivityRecord[],
   sessions: readonly Session[],
@@ -398,48 +348,45 @@ function attachActivityInsights(
     if (activity.status !== "ready" || !activity.summary || isDuplicateActivity(activity)) {
       return activity;
     }
-    if (!activityUsesCurrentThresholds(activity, metrics)) {
-      return {
-        ...activity,
-        feedback: null,
-        suggestedSessionId: null,
-        matchConfidence: null,
-      };
-    }
 
-    const candidates = activity.linkedSessionId || activity.autoMatchDismissedAt
-      ? []
-      : sessions.filter((session) => isSessionCompatibleWithActivity(session, activity));
-    const suggestion = candidates.length === 1 ? candidates[0] : null;
+    const match = activity.linkedSessionId || activity.autoMatchDismissedAt
+      ? null
+      : matchActivityToSession(activity, sessions);
+    const suggestion = match?.session ?? null;
     const matchConfidence = activity.linkedSessionId
       ? activity.matchConfidence
-      : suggestion
-        ? getActivityMatchConfidence(suggestion, activity)
-        : null;
+      : match?.confidence ?? null;
     const effectiveSessionId = activity.linkedSessionId
-      ?? (typeof matchConfidence === "number" && matchConfidence >= 95
+      ?? (
+        typeof matchConfidence === "number"
+        && matchConfidence >= AUTO_ACTIVITY_MATCH_MIN_CONFIDENCE
         ? suggestion?.id ?? null
-        : null);
+        : null
+      );
     const matchedSession = sessions.find((session) => session.id === effectiveSessionId);
     const feedbackKind = matchedSession?.adaptation?.decision === "deintensify"
       ? "easy"
       : matchedSession?.kind ?? sessionKindFromId(effectiveSessionId);
-    const feedback = getActivityFeedback(activity.summary, feedbackKind);
+    const feedback = activityUsesCurrentThresholds(activity, metrics)
+      ? getActivityFeedback(activity.summary, feedbackKind)
+      : null;
 
     return {
       ...activity,
       feedback,
       suggestedSessionId: suggestion?.id ?? null,
       matchConfidence,
+      matchReason: activity.linkedSessionId
+        ? activity.matchReason
+        : match?.reason ?? null,
     };
   });
 }
 
-const ACTIVITY_MATCHING_HISTORY_DAYS = 42;
-
 type ActivitySessionWindowOptions = {
   today: IsoDate;
   hyroxDay: HyroxDay;
+  hyroxDaysByWeek?: Readonly<Record<string, HyroxDay>>;
   easyHrLow: number;
   easyHrHigh: number;
 };
@@ -452,10 +399,12 @@ type ActivitySessionWindowOptions = {
 export function buildActivitySessionWindow({
   today,
   hyroxDay,
+  hyroxDaysByWeek,
   easyHrLow,
   easyHrHigh,
 }: ActivitySessionWindowOptions): AdaptiveSession[] {
-  const historyStart = addIsoDateDays(today, -ACTIVITY_MATCHING_HISTORY_DAYS);
+  if (today < TRAINING_PLAN_START_DATE) return [];
+  const historyStart = TRAINING_PLAN_START_DATE;
   const firstWeekStart = startOfIsoWeek(historyStart);
   const currentWeekStart = startOfIsoWeek(today);
   const sessions: AdaptiveSession[] = [];
@@ -467,7 +416,9 @@ export function buildActivitySessionWindow({
   ) {
     sessions.push(...buildWeekSessions({
       weekStart,
-      hyroxDay,
+      hyroxDay: weekStart === currentWeekStart
+        ? hyroxDay
+        : hyroxDaysByWeek?.[weekStart] ?? "sat",
       easyHrLow,
       easyHrHigh,
     }));
@@ -712,6 +663,8 @@ function getLocalCoachFeedback(
 function App() {
   const [view, setView] = useState<View>(() => appViewFromHref(window.location.href));
   const autoLinkAttemptedRef = useRef(new Set<string>());
+  const autoLinkRetryCountRef = useRef(new Map<string, number>());
+  const [autoLinkRetryVersion, setAutoLinkRetryVersion] = useState(0);
   const stravaCallbackHandledRef = useRef(false);
   const today = useBangkokToday();
   const currentWeekStart = startOfIsoWeek(today);
@@ -731,9 +684,16 @@ function App() {
   const baseActivitySessions = useMemo(() => buildActivitySessionWindow({
     today,
     hyroxDay,
+    hyroxDaysByWeek: cloud.hyroxDaysByWeek,
     easyHrLow: targets.easyHrLow,
     easyHrHigh: targets.easyHrHigh,
-  }), [hyroxDay, targets.easyHrHigh, targets.easyHrLow, today]);
+  }), [
+    cloud.hyroxDaysByWeek,
+    hyroxDay,
+    targets.easyHrHigh,
+    targets.easyHrLow,
+    today,
+  ]);
   const proposalActivities = useMemo(
     () => attachActivityInsights(uploads as ActivityRecord[], baseActivitySessions, metrics),
     [baseActivitySessions, metrics, uploads],
@@ -957,29 +917,50 @@ function App() {
 
   useEffect(() => {
     if (!cloud.session || !cloud.dataReady) return;
-    const eligible = decisionActivities.filter((activity) =>
+    const eligible = activities.filter((activity) =>
       activity.status === "ready"
       && Boolean(activity.summary)
+      && !cloud.processingActivityIds.includes(activity.id)
       && !activity.linkedSessionId
       && !activity.autoMatchDismissedAt
       && !isDuplicateActivity(activity)
       && Boolean(activity.suggestedSessionId)
-      && (activity.matchConfidence ?? 0) >= 95
-      && !autoLinkAttemptedRef.current.has(activity.id));
+      && (activity.matchConfidence ?? 0) >= AUTO_ACTIVITY_MATCH_MIN_CONFIDENCE
+      && !autoLinkAttemptedRef.current.has(
+        `${activity.id}:${activity.suggestedSessionId}`,
+      ));
 
     eligible.forEach((activity) => {
       const sessionId = activity.suggestedSessionId;
       if (!sessionId) return;
-      autoLinkAttemptedRef.current.add(activity.id);
+      const attemptKey = `${activity.id}:${sessionId}`;
+      autoLinkAttemptedRef.current.add(attemptKey);
       void cloud.linkActivityToSession(activity.id, sessionId, {
         source: "auto",
         confidence: activity.matchConfidence,
-        reason: "วันที่ ชนิดกิจกรรม เวลา และ effort ตรงกับ prescription เดียวในตาราง",
+        reason: activity.matchReason
+          ?? "วันที่และชนิดกิจกรรมตรงกับ session เดียวในตาราง",
+      }).then(() => {
+        autoLinkRetryCountRef.current.delete(attemptKey);
       }).catch((error) => {
         reportSaveError(error);
+        const retryCount = (autoLinkRetryCountRef.current.get(attemptKey) ?? 0) + 1;
+        autoLinkRetryCountRef.current.set(attemptKey, retryCount);
+        if (retryCount >= 3) return;
+        window.setTimeout(() => {
+          autoLinkAttemptedRef.current.delete(attemptKey);
+          setAutoLinkRetryVersion((current) => current + 1);
+        }, retryCount * 1_500);
       });
     });
-  }, [cloud.dataReady, cloud.linkActivityToSession, cloud.session, decisionActivities]);
+  }, [
+    autoLinkRetryVersion,
+    activities,
+    cloud.dataReady,
+    cloud.linkActivityToSession,
+    cloud.processingActivityIds,
+    cloud.session,
+  ]);
 
   function handleNavigate(nextView: View) {
     setView(nextView);

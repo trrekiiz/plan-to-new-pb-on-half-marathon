@@ -373,6 +373,79 @@ test("new evidence changes the recommendation identity without invalidating the 
   assert.notEqual(before.recommendationKey, after.recommendationKey);
 });
 
+test("sync and same-session confirmation stay stable, while source, actual, and session identity changes do not", () => {
+  const shared = {
+    sessions: weekSessions(),
+    checkIns: {},
+    readinessHistory: [readiness()],
+    metrics,
+    today: "2026-07-29" as const,
+  };
+  const original = activity({ id: "stable-evidence", date: "2026-07-28" });
+  const initial = buildAdaptivePlanProposal({ ...shared, activities: [original] });
+
+  const resynced = structuredClone(original);
+  resynced.processedAt = "2026-07-29T15:30:00.000Z";
+  resynced.uploadedAt = "2026-07-29T15:30:00.000Z";
+  const afterTimestampOnlySync = buildAdaptivePlanProposal({
+    ...shared,
+    activities: [resynced],
+  });
+
+  assert.equal(afterTimestampOnlySync.inputFingerprint, initial.inputFingerprint);
+  assert.equal(afterTimestampOnlySync.recommendationKey, initial.recommendationKey);
+
+  const changedSource = structuredClone(resynced);
+  changedSource.summary!.sourceSha256 = "f".repeat(64);
+  const afterSourceChange = buildAdaptivePlanProposal({
+    ...shared,
+    activities: [changedSource],
+  });
+  assert.notEqual(afterSourceChange.recommendationKey, initial.recommendationKey);
+
+  const changedActual = structuredClone(resynced);
+  changedActual.summary!.distanceMeters += 500;
+  const afterActualChange = buildAdaptivePlanProposal({
+    ...shared,
+    activities: [changedActual],
+  });
+  assert.notEqual(afterActualChange.recommendationKey, initial.recommendationKey);
+
+  const changedAnalysis = structuredClone(resynced);
+  changedAnalysis.summary!.analysis.edwards.load += 25;
+  const afterAnalysisChange = buildAdaptivePlanProposal({
+    ...shared,
+    activities: [changedAnalysis],
+  });
+  assert.notEqual(afterAnalysisChange.recommendationKey, initial.recommendationKey);
+
+  const suggestedOnly = structuredClone(resynced);
+  suggestedOnly.linkedSessionId = null;
+  suggestedOnly.suggestedSessionId = "2026-07-28:easy";
+  suggestedOnly.matchConfidence = 95;
+  const beforeConfirmedLink = buildAdaptivePlanProposal({
+    ...shared,
+    activities: [suggestedOnly],
+  });
+  const confirmedLink = structuredClone(suggestedOnly);
+  confirmedLink.linkedSessionId = "2026-07-28:easy";
+  const afterConfirmedLink = buildAdaptivePlanProposal({
+    ...shared,
+    activities: [confirmedLink],
+  });
+
+  assert.equal(afterConfirmedLink.recommendationKey, beforeConfirmedLink.recommendationKey);
+
+  const changedSession = structuredClone(confirmedLink);
+  changedSession.linkedSessionId = "2026-07-28:quality";
+  const afterSessionChange = buildAdaptivePlanProposal({
+    ...shared,
+    activities: [changedSession],
+  });
+
+  assert.notEqual(afterSessionChange.recommendationKey, beforeConfirmedLink.recommendationKey);
+});
+
 test("future and stale-threshold activities cannot change the adaptive plan", () => {
   const future = activity({
     id: "future-load",

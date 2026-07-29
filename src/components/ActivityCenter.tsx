@@ -630,7 +630,7 @@ function FeedbackPanel({ feedback }: { feedback: ActivityFeedback | null | undef
     <section aria-labelledby="feedback-heading" className="border border-ink bg-ink p-5 text-sheet sm:p-7">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
         <div className="max-w-2xl">
-          <p className="font-display text-xs font-semibold uppercase text-coral">Local training rules</p>
+          <p className="font-display text-xs font-semibold uppercase text-coral">Adaptive Coach · session analysis</p>
           <h3 id="feedback-heading" className="mt-2 font-display text-2xl font-semibold text-balance">{feedback.title}</h3>
           <p className="mt-3 text-sm leading-6 text-pretty text-sheet/70">{feedback.body}</p>
         </div>
@@ -674,7 +674,7 @@ function PlanImpactPanel({
   if (!included) {
     return (
       <section aria-labelledby="plan-impact-heading" className="border border-ink/20 bg-sheet p-5 sm:p-6">
-        <p className="font-display text-xs font-semibold uppercase text-ink/45">Plan impact</p>
+        <p className="font-display text-xs font-semibold uppercase text-ink/45">Adaptive Coach · plan impact</p>
         <h3 id="plan-impact-heading" className="mt-1 font-display text-xl font-semibold text-balance">
           วิเคราะห์กิจกรรมแล้ว แต่ยังไม่ใช้เปลี่ยนสัปดาห์นี้
         </h3>
@@ -690,7 +690,7 @@ function PlanImpactPanel({
     <section aria-labelledby="plan-impact-heading" className="border border-ink bg-moss p-5 text-sheet sm:p-6">
       <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start">
         <div>
-          <p className="font-display text-xs font-semibold uppercase text-sheet/60">Plan impact · evidence window</p>
+          <p className="font-display text-xs font-semibold uppercase text-sheet/60">Adaptive Coach · evidence window</p>
           <h3 id="plan-impact-heading" className="mt-1 font-display text-xl font-semibold text-balance">
             {changes.length > 0
               ? `หลักฐานรวมล่าสุดเสนอปรับ ${changes.length} session`
@@ -1118,6 +1118,18 @@ export function ActivityCenter({
   const archiveComplete = activities.length > 0
     && archivePendingCount === 0
     && archiveFailedCount === 0;
+  const matchedCount = activities.filter(
+    (activity) =>
+      activity.status === "ready"
+      && Boolean(activity.summary)
+      && Boolean(activity.linkedSessionId)
+      && !activity.duplicateOfFileId,
+  ).length;
+  const coachEvidenceCount = adaptiveProposal?.sourceActivityIds.filter(
+    (activityId) => activities.some(
+      (activity) => activity.id === activityId && !activity.duplicateOfFileId,
+    ),
+  ).length ?? 0;
 
   function handleSelectActivity(activityId: string) {
     setInternalSelectedActivityId(activityId);
@@ -1247,14 +1259,26 @@ export function ActivityCenter({
                   ข้อมูลเดิมจะถูกอ่านจาก Private cloud อัตโนมัติ ไม่ต้องอัปโหลดซ้ำ
                 </p>
               </div>
-              <span
-                className={cn(
-                  "w-fit border px-3 py-2 text-xs tabular-nums",
-                  archiveComplete ? "border-sheet/30" : "border-ink/20",
-                )}
-              >
-                {analyzedCount}/{activities.length} analyzed
-              </span>
+              <dl className="grid grid-cols-2 gap-2 text-xs tabular-nums">
+                <div
+                  className={cn(
+                    "min-w-24 border px-3 py-2",
+                    archiveComplete ? "border-sheet/30" : "border-ink/20",
+                  )}
+                >
+                  <dt className={archiveComplete ? "text-sheet/60" : "text-ink/50"}>Matched</dt>
+                  <dd className="mt-1 font-semibold">{matchedCount}/{analyzedCount}</dd>
+                </div>
+                <div
+                  className={cn(
+                    "min-w-24 border px-3 py-2",
+                    archiveComplete ? "border-sheet/30" : "border-ink/20",
+                  )}
+                >
+                  <dt className={archiveComplete ? "text-sheet/60" : "text-ink/50"}>Coach ใช้</dt>
+                  <dd className="mt-1 font-semibold">{coachEvidenceCount}</dd>
+                </div>
+              </dl>
             </section>
             <div className="grid gap-5 xl:grid-cols-[19rem_minmax(0,1fr)]">
               <ActivityList

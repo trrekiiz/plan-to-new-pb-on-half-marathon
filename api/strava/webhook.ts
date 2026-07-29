@@ -2,6 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { waitUntil } from "@vercel/functions";
 import {
+  createServerActivityAutoMatcher,
+  type StravaAutoMatchRow,
+} from "../_lib/activity-auto-match.js";
+import {
   athleteThresholds,
   buildStravaActivityRow,
   createStravaServiceClient,
@@ -288,7 +292,20 @@ async function processWebhookEvent(
       thresholds,
       syncedAt,
     );
-    await upsertStravaActivity(serviceClient, imported);
+    const persisted = await upsertStravaActivity(serviceClient, imported);
+    try {
+      await createServerActivityAutoMatcher(
+        serviceClient,
+        userId,
+      ).matchStravaRow(persisted as StravaAutoMatchRow);
+    } catch (matchError) {
+      // Importing provider truth must not fail because optional plan matching
+      // could not resolve a weekly preference.
+      console.error("[strava.webhook] Automatic session matching failed", {
+        activityId: event.object_id,
+        error: safeErrorMessage(matchError),
+      });
+    }
     const { error: syncError } = await serviceClient
       .from("strava_connections")
       .update({ status: "connected", last_synced_at: syncedAt })

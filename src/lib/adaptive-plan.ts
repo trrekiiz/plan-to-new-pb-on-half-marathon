@@ -652,17 +652,26 @@ export function buildAdaptivePlanProposal(options: BuildAdaptivePlanOptions): Ad
     baseFingerprint,
     today: options.today,
     activities: sourceActivities
-      .map((activity) => ({
-        id: activity.id,
-        processedAt: activity.processedAt ?? null,
-        sessionId: effectiveSessionId(activity),
-        activityDate: activity.summary?.activityDate ?? null,
-        edwardsLoad: activity.summary?.analysis.edwards.load ?? null,
-        heartRateCoverage: activity.summary ? heartRateCoverage(activity) : null,
-        easyPercent: activity.summary?.analysis.easyHeartRatePercent ?? null,
-        aboveEasyPercent: activity.summary?.analysis.aboveEasyHeartRatePercent ?? null,
-        heartRateDrift: activity.summary?.analysis.heartRateDrift?.percent ?? null,
-      }))
+      .map((activity) => {
+        const summary = activity.summary!;
+        return {
+          id: activity.id,
+          sourceSha256: summary.sourceSha256,
+          analyzerVersion: summary.analyzerVersion,
+          thresholds: summary.thresholds,
+          effectiveSessionId: effectiveSessionId(activity),
+          activityDate: summary.activityDate,
+          durationSeconds: summary.durationSeconds,
+          movingSeconds: summary.movingSeconds,
+          distanceMeters: summary.distanceMeters,
+          averagePaceSecondsPerKm: summary.averagePaceSecondsPerKm,
+          edwardsLoad: summary.analysis.edwards.load,
+          heartRateCoverage: heartRateCoverage(activity),
+          easyPercent: summary.analysis.easyHeartRatePercent,
+          aboveEasyPercent: summary.analysis.aboveEasyHeartRatePercent,
+          heartRateDrift: summary.analysis.heartRateDrift?.percent ?? null,
+        };
+      })
       .sort((left, right) => left.id.localeCompare(right.id)),
     checkIns: checkIns
       .map((entry) => [entry.sessionId, entry.completedAt, entry.rpe, entry.soreness, entry.pain])

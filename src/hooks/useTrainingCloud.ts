@@ -16,8 +16,10 @@ import {
 } from "../lib/strava-sync-state";
 import { isSupabaseConfigured, supabase } from "../lib/supabase";
 import {
+  addIsoDateDays,
   isIsoDate as isCalendarIsoDate,
   startOfIsoWeek,
+  TRAINING_PLAN_START_DATE,
   toBangkokIsoDate,
   type IsoDate,
 } from "../lib/training-calendar";
@@ -404,6 +406,9 @@ function stravaActivityFromRow(row: Record<string, unknown>): ActivityRecord {
     : null;
   const validSummary = summary?.schemaVersion === 1
     && summary.sourceFormat === "strava";
+  const canonicalActivityDate = isCalendarIsoDate(String(row.activity_date || ""))
+    ? String(row.activity_date) as IsoDate
+    : null;
   return {
     id: String(row.id),
     source: "strava",
@@ -419,7 +424,14 @@ function stravaActivityFromRow(row: Record<string, unknown>): ActivityRecord {
     analysisVersion: validSummary ? summary.analyzerVersion : null,
     analysisRevision: validSummary ? 1 : null,
     parseError: validSummary ? null : "Strava ส่งข้อมูลกิจกรรมมาไม่ครบ กรุณากด Sync ใหม่",
-    summary: validSummary ? summary : null,
+    summary: validSummary
+      ? {
+          ...summary,
+          // Strava's persisted local activity date is also the date enforced
+          // by the plan-link constraint. Keep UI matching on that same day.
+          activityDate: canonicalActivityDate ?? summary.activityDate,
+        }
+      : null,
     linkedSessionId: row.planned_session_id ? String(row.planned_session_id) : null,
     linkSource: row.link_source === "auto" || row.link_source === "manual" ? row.link_source : null,
     matchConfidence: nullableNumber(row.match_confidence),
@@ -645,6 +657,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
   const [uploads, setUploads] = useState<ActivityRecord[]>([]);
   const [processingActivityIds, setProcessingActivityIds] = useState<string[]>([]);
   const [hyroxDay, setHyroxDayState] = useState<HyroxDay>("sat");
+  const [hyroxDaysByWeek, setHyroxDaysByWeek] = useState<Record<string, HyroxDay>>({});
   const [lockedSessionIds, setLockedSessionIds] = useState<string[]>([]);
   const [metrics, setMetricsState] = useState<AthleteMetrics>(defaultMetrics);
   const [coachRatings, setCoachRatings] = useState<CoachRatingEvent[]>([]);
@@ -841,6 +854,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
         optimisticHyroxDayRef.current = "sat";
         optimisticLockedSessionIdsRef.current = [];
         setHyroxDayState("sat");
+        setHyroxDaysByWeek({});
         setLockedSessionIds([]);
         setDataReady(false);
         setSyncState("loading");
@@ -875,6 +889,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
         latestLockMutationRef.current = 0;
         optimisticLockedSessionIdsRef.current = [];
         setHyroxDayState("sat");
+        setHyroxDaysByWeek({});
         setLockedSessionIds([]);
         setDataReady(true);
         setSyncState("synced");
@@ -972,7 +987,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
         stravaRows,
         ratingResult,
         readinessResult,
-        weeklyPreferenceResult,
+        weeklyPreferenceHistoryResult,
         adaptivePlanResult,
       ] = await Promise.all([
         client.from("workout_checkins").select("*").eq("user_id", user.id).order("completed_at"),
@@ -980,7 +995,13 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
         loadStravaActivityRows(),
         client.from("coach_ratings").select("*").eq("user_id", user.id).order("created_at"),
         client.from("daily_readiness").select("*").eq("user_id", user.id).order("readiness_date", { ascending: false }).limit(90),
-        client.from("weekly_plan_preferences").select("hyrox_day,locked_session_ids").eq("user_id", user.id).eq("week_start", currentWeekStart).maybeSingle(),
+        client
+          .from("weekly_plan_preferences")
+          .select("week_start,hyrox_day,locked_session_ids")
+          .eq("user_id", user.id)
+          .gte("week_start", TRAINING_PLAN_START_DATE)
+          .lte("week_start", currentWeekStart)
+          .order("week_start"),
         client
           .from("coach_recommendations")
           .select("*")
@@ -993,7 +1014,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       if (checkInResult.error) throw checkInResult.error;
       if (ratingResult.error) throw ratingResult.error;
       if (readinessResult.error) throw readinessResult.error;
-      if (weeklyPreferenceResult.error) throw weeklyPreferenceResult.error;
+      if (weeklyPreferenceHistoryResult.error) throw weeklyPreferenceHistoryResult.error;
       if (adaptivePlanResult.error) throw adaptivePlanResult.error;
 
       const nextCheckIns = Object.fromEntries(
@@ -1005,17 +1026,29 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
 
       if (generation !== loadGenerationRef.current) return;
       setMetricsState(metricsFromProfile(profileResult.data as ProfileRow, defaultMetrics));
-      const nextHyroxDay: HyroxDay = weeklyPreferenceResult.data?.hyrox_day === "sun"
-        ? "sun"
-        : weeklyPreferenceResult.data?.hyrox_day === "sat"
-          ? "sat"
-          : profileResult.data.hyrox_day === "sun"
-            ? "sun"
-            : "sat";
+      const profileHyroxDay: HyroxDay = profileResult.data.hyrox_day === "sun" ? "sun" : "sat";
+      const nextHyroxDaysByWeek: Record<string, HyroxDay> = {};
+      for (
+        let weekStart = TRAINING_PLAN_START_DATE;
+        weekStart <= currentWeekStart;
+        weekStart = addIsoDateDays(weekStart, 7)
+      ) {
+        nextHyroxDaysByWeek[weekStart] = profileHyroxDay;
+      }
+      (weeklyPreferenceHistoryResult.data || []).forEach((row) => {
+        const weekStart = String(row.week_start || "");
+        if (!isCalendarIsoDate(weekStart)) return;
+        nextHyroxDaysByWeek[weekStart] = row.hyrox_day === "sun" ? "sun" : "sat";
+      });
+      const currentWeeklyPreference = (weeklyPreferenceHistoryResult.data || []).find(
+        (row) => String(row.week_start) === currentWeekStart,
+      );
+      const nextHyroxDay = nextHyroxDaysByWeek[currentWeekStart] ?? profileHyroxDay;
       optimisticHyroxDayRef.current = nextHyroxDay;
       setHyroxDayState(nextHyroxDay);
-      const nextLockedSessionIds = Array.isArray(weeklyPreferenceResult.data?.locked_session_ids)
-        ? weeklyPreferenceResult.data.locked_session_ids.map(String)
+      setHyroxDaysByWeek(nextHyroxDaysByWeek);
+      const nextLockedSessionIds = Array.isArray(currentWeeklyPreference?.locked_session_ids)
+        ? currentWeeklyPreference.locked_session_ids.map(String)
         : [];
       optimisticLockedSessionIdsRef.current = nextLockedSessionIds;
       setLockedSessionIds(nextLockedSessionIds);
@@ -1461,6 +1494,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     latestHyroxMutationRef.current = mutationId;
     optimisticHyroxDayRef.current = day;
     setHyroxDayState(day);
+    setHyroxDaysByWeek((current) => ({ ...current, [currentWeekStart]: day }));
     const client = supabase;
     const cloudSession = session;
     if (!client || !cloudSession) return;
@@ -1488,6 +1522,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       ) {
         optimisticHyroxDayRef.current = previous;
         setHyroxDayState(previous);
+        setHyroxDaysByWeek((current) => ({ ...current, [currentWeekStart]: previous }));
       }
       throw error;
     }
@@ -2365,6 +2400,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     configured: isSupabaseConfigured,
     dataReady,
     hyroxDay,
+    hyroxDaysByWeek,
     lockedSessionIds,
     metrics,
     processingActivityIds,

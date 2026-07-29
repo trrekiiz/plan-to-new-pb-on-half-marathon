@@ -1,5 +1,9 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
+  createServerActivityAutoMatcher,
+  type StravaAutoMatchRow,
+} from "../_lib/activity-auto-match.js";
+import {
   athleteThresholds,
   authenticateStravaRequest,
   buildStravaActivityRow,
@@ -239,6 +243,7 @@ async function reanalyzeStoredActivities(
 async function importStravaBatch(
   serviceClient: SupabaseClient,
   userId: string,
+  activityMatcher: ReturnType<typeof createServerActivityAutoMatcher>,
   connection: Awaited<ReturnType<typeof freshStravaConnection>>,
   thresholds: Awaited<ReturnType<typeof athleteThresholds>>,
   cursor: Extract<StravaSyncCursor, { mode: "sync" }> | null,
@@ -303,6 +308,18 @@ async function importStravaBatch(
           serviceClient,
           imported,
         );
+        try {
+          await activityMatcher.matchStravaRow(
+            persisted as StravaAutoMatchRow,
+          );
+        } catch (matchError) {
+          console.error("[strava.sync] Automatic session matching failed", {
+            activityId: imported.activityId,
+            error: matchError instanceof Error
+              ? matchError.message.slice(0, 500)
+              : "Unknown matching error",
+          });
+        }
         if (existing.has(String(imported.activityId))) result.updated += 1;
         else result.imported += 1;
         activities.push(importedActivityPayload(imported, persisted.id));
@@ -416,6 +433,10 @@ async function handleSync(request: Request) {
     const imported = await importStravaBatch(
       authentication.serviceClient,
       authentication.user.id,
+      createServerActivityAutoMatcher(
+        authentication.serviceClient,
+        authentication.user.id,
+      ),
       connection,
       thresholds,
       body.cursor as Extract<StravaSyncCursor, { mode: "sync" }> | null,

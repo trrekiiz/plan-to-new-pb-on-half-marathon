@@ -856,7 +856,7 @@ export async function upsertStravaActivity(
   const { data, error } = await serviceClient
     .from("strava_activities")
     .upsert(imported.row, { onConflict: "strava_activity_id" })
-    .select("id,user_id,strava_activity_id,planned_session_id")
+    .select("id,user_id,strava_activity_id,activity_date,name,summary,planned_session_id,auto_match_dismissed_at,deleted_at")
     .single();
   if (error) throw error;
   return data;

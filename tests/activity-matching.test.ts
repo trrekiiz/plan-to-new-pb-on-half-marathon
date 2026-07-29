@@ -8,6 +8,7 @@ type AppActivityMatchingModule = {
   buildActivitySessionWindow: (options: {
     today: "2026-10-14";
     hyroxDay: "sat";
+    hyroxDaysByWeek?: Readonly<Record<string, "sat" | "sun">>;
     easyHrLow: number;
     easyHrHigh: number;
   }) => AdaptiveSession[];
@@ -34,7 +35,7 @@ describe("historical activity matching sessions", () => {
     await server.close();
   });
 
-  it("covers the exact 42-day history and the remainder of the current week", () => {
+  it("covers the plan from its real start and the remainder of the current week", () => {
     const sessions = appModule.buildActivitySessionWindow({
       today: "2026-10-14",
       hyroxDay: "sat",
@@ -42,13 +43,34 @@ describe("historical activity matching sessions", () => {
       easyHrHigh: 168,
     });
 
-    assert.equal(sessions[0].plannedFor, "2026-09-02");
+    assert.equal(sessions[0].plannedFor, "2026-07-20");
     assert.equal(sessions.at(-1)?.plannedFor, "2026-10-18");
-    assert.equal(sessions.length, 47);
-    assert.equal(new Set(sessions.map((session) => session.plannedFor)).size, 47);
+    assert.equal(sessions.length, 91);
+    assert.equal(new Set(sessions.map((session) => session.plannedFor)).size, 91);
     assert.equal(
       sessions.find((session) => session.plannedFor === "2026-09-15")?.kind,
       "quality",
+    );
+  });
+
+  it("keeps historical HYROX choices independent from the current week", () => {
+    const sessions = appModule.buildActivitySessionWindow({
+      today: "2026-10-14",
+      hyroxDay: "sun",
+      hyroxDaysByWeek: {
+        "2026-07-20": "sat",
+      },
+      easyHrLow: 156,
+      easyHrHigh: 168,
+    });
+
+    assert.equal(
+      sessions.find((session) => session.plannedFor === "2026-07-25")?.kind,
+      "hyrox",
+    );
+    assert.equal(
+      sessions.find((session) => session.plannedFor === "2026-10-18")?.kind,
+      "hyrox",
     );
   });
 
