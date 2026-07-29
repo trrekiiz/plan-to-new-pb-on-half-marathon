@@ -14,11 +14,12 @@ import {
   toBangkokIsoDate,
   type IsoDate,
 } from "../lib/training-calendar";
-import type {
-  ActivityFileType,
-  ActivityProcessingStatus,
-  ActivityRecord,
-  ActivitySummary,
+import {
+  CURRENT_ACTIVITY_ANALYZER_VERSION,
+  type ActivityFileType,
+  type ActivityProcessingStatus,
+  type ActivityRecord,
+  type ActivitySummary,
 } from "../types/activity";
 import {
   emptyReadinessDraft,
@@ -59,7 +60,9 @@ type BackfillRetry = {
 };
 
 const MAX_BACKFILL_ATTEMPTS = 3;
+const MAX_SERVER_PROCESSING_ATTEMPTS = 5;
 const BACKFILL_RETRY_DELAYS_MS = [5_000, 30_000] as const;
+const ACTIVITY_LOAD_PAGE_SIZE = 200;
 
 const readinessLabels = new Set<ReadinessLabel>(["poor", "low", "moderate", "high", "prime", "unknown"]);
 const workoutKinds = new Set<WorkoutKind>(["rest", "easy", "quality", "hyrox", "long", "race"]);
@@ -206,6 +209,14 @@ function activityFromRow(row: Record<string, unknown>): ActivityRecord {
     processingStartedAt: row.processing_started_at ? String(row.processing_started_at) : null,
     processingLeaseExpiresAt: row.processing_lease_expires_at ? String(row.processing_lease_expires_at) : null,
     processingAttemptCount: requiredNumber(row.processing_attempt_count, 0),
+    analysisVersion: row.analysis_version ? String(row.analysis_version) : null,
+    analysisRevision: nullableNumber(row.analysis_revision),
+    reanalysisTarget: row.reanalysis_target && typeof row.reanalysis_target === "object"
+      ? row.reanalysis_target as ActivityRecord["reanalysisTarget"]
+      : null,
+    reanalysisAttemptCount: requiredNumber(row.reanalysis_attempt_count, 0),
+    reanalysisLastError: row.reanalysis_last_error ? String(row.reanalysis_last_error) : null,
+    reanalysisFailedAt: row.reanalysis_failed_at ? String(row.reanalysis_failed_at) : null,
     parseError: row.parse_error ? String(row.parse_error) : null,
     summary,
     linkedSessionId: row.planned_session_id ? String(row.planned_session_id) : null,
@@ -218,17 +229,43 @@ function activityFromRow(row: Record<string, unknown>): ActivityRecord {
   };
 }
 
-function activityThresholdsAreStale(activity: ActivityRecord, metrics: AthleteMetrics) {
+function activityAnalysisIsStale(activity: ActivityRecord, metrics: AthleteMetrics) {
   if (
     (activity.status !== "ready" && activity.status !== "failed")
     || !activity.summary
     || activity.duplicateOfFileId
   ) return false;
   const snapshot = activity.summary.thresholds;
-  return snapshot.hrMax !== metrics.hrMax
+  return activity.analysisVersion !== CURRENT_ACTIVITY_ANALYZER_VERSION
+    || snapshot.hrMax !== metrics.hrMax
     || snapshot.ltHr !== metrics.ltHr
     || snapshot.ltPower !== metrics.ltPower
     || snapshot.vt1Hr !== (metrics.vt1Hr ?? null);
+}
+
+function activityReanalysisTargetIsCurrent(
+  activity: ActivityRecord,
+  metrics: AthleteMetrics,
+) {
+  const target = activity.reanalysisTarget;
+  const thresholds = target?.thresholds;
+  return target?.analyzerVersion === CURRENT_ACTIVITY_ANALYZER_VERSION
+    && target.schemaVersion === 1
+    && thresholds?.hrMax === metrics.hrMax
+    && thresholds.ltHr === metrics.ltHr
+    && thresholds.ltPower === metrics.ltPower
+    && thresholds.vt1Hr === (metrics.vt1Hr ?? null);
+}
+
+function activityHasProcessingAttemptRemaining(
+  activity: ActivityRecord,
+  metrics: AthleteMetrics,
+) {
+  if (activity.summary) {
+    return !activityReanalysisTargetIsCurrent(activity, metrics)
+      || (activity.reanalysisAttemptCount ?? 0) < MAX_SERVER_PROCESSING_ATTEMPTS;
+  }
+  return (activity.processingAttemptCount ?? 0) < MAX_SERVER_PROCESSING_ATTEMPTS;
 }
 
 function processingLeaseExpired(activity: ActivityRecord) {
@@ -476,14 +513,41 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
   }, [defaultMetrics, updateMutationIdentity]);
 
   const loadCloudData = useCallback(async (user: User, generation: number) => {
-    if (!supabase) return;
+    const client = supabase;
+    if (!client) return;
     if (generation !== loadGenerationRef.current) return;
     setDataReady(false);
     setSyncState("loading");
     setCloudError("");
 
     try {
-      let profileResult = await supabase
+      const loadActivityRows = async () => {
+        const rows: Record<string, unknown>[] = [];
+        const seenIds = new Set<string>();
+
+        for (let from = 0; ; from += ACTIVITY_LOAD_PAGE_SIZE) {
+          if (generation !== loadGenerationRef.current) return rows;
+          const result = await client
+            .from("activity_files")
+            .select("*")
+            .eq("user_id", user.id)
+            .order("uploaded_at", { ascending: false })
+            .order("id", { ascending: false })
+            .range(from, from + ACTIVITY_LOAD_PAGE_SIZE - 1);
+          if (result.error) throw result.error;
+
+          const page = (result.data || []) as Record<string, unknown>[];
+          page.forEach((row) => {
+            const id = String(row.id);
+            if (seenIds.has(id)) return;
+            seenIds.add(id);
+            rows.push(row);
+          });
+          if (page.length < ACTIVITY_LOAD_PAGE_SIZE) return rows;
+        }
+      };
+
+      let profileResult = await client
         .from("athlete_profiles")
         .select("*")
         .eq("user_id", user.id)
@@ -491,7 +555,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
 
       if (profileResult.error) throw profileResult.error;
       if (!profileResult.data) {
-        const seeded = await supabase
+        const seeded = await client
           .from("athlete_profiles")
           .upsert(profileSeed(user.id, defaultMetrics), { onConflict: "user_id" })
           .select("*")
@@ -502,23 +566,18 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
 
       const [
         checkInResult,
-        uploadResult,
+        uploadRows,
         ratingResult,
         readinessResult,
         weeklyPreferenceResult,
         adaptivePlanResult,
       ] = await Promise.all([
-        supabase.from("workout_checkins").select("*").eq("user_id", user.id).order("completed_at"),
-        supabase
-          .from("activity_files")
-          .select("*")
-          .eq("user_id", user.id)
-          .order("uploaded_at", { ascending: false })
-          .limit(200),
-        supabase.from("coach_ratings").select("*").eq("user_id", user.id).order("created_at"),
-        supabase.from("daily_readiness").select("*").eq("user_id", user.id).order("readiness_date", { ascending: false }).limit(90),
-        supabase.from("weekly_plan_preferences").select("hyrox_day,locked_session_ids").eq("user_id", user.id).eq("week_start", currentWeekStart).maybeSingle(),
-        supabase
+        client.from("workout_checkins").select("*").eq("user_id", user.id).order("completed_at"),
+        loadActivityRows(),
+        client.from("coach_ratings").select("*").eq("user_id", user.id).order("created_at"),
+        client.from("daily_readiness").select("*").eq("user_id", user.id).order("readiness_date", { ascending: false }).limit(90),
+        client.from("weekly_plan_preferences").select("hyrox_day,locked_session_ids").eq("user_id", user.id).eq("week_start", currentWeekStart).maybeSingle(),
+        client
           .from("coach_recommendations")
           .select("*")
           .eq("user_id", user.id)
@@ -528,7 +587,6 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       ]);
 
       if (checkInResult.error) throw checkInResult.error;
-      if (uploadResult.error) throw uploadResult.error;
       if (ratingResult.error) throw ratingResult.error;
       if (readinessResult.error) throw readinessResult.error;
       if (weeklyPreferenceResult.error) throw weeklyPreferenceResult.error;
@@ -558,7 +616,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       optimisticLockedSessionIdsRef.current = nextLockedSessionIds;
       setLockedSessionIds(nextLockedSessionIds);
       setCheckIns(nextCheckIns);
-      setUploads((uploadResult.data || []).map((row) => activityFromRow(row as Record<string, unknown>)));
+      setUploads(uploadRows.map(activityFromRow));
       setCoachRatings((ratingResult.data || []).map((row) => ({
         recommendationId: row.recommendation_id,
         rating: row.rating,
@@ -1127,6 +1185,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     if (!cloudSession) return;
     const context = mutationContextFor(cloudSession.user.id);
     if (!mutationIsCurrent(context)) return;
+    if (!activityHasProcessingAttemptRemaining(activity, metrics)) return;
 
     const previous = backfillRetriesRef.current.get(activity.id);
     const attempt = (previous?.attempts ?? 0) + 1;
@@ -1164,17 +1223,21 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
         setBackfillRetryVersion((current) => current + 1);
       }
     }
-  }, [mutationContextFor, mutationIsCurrent, processActivity, session]);
+  }, [metrics, mutationContextFor, mutationIsCurrent, processActivity, session]);
 
   useEffect(() => {
     if (!session || !dataReady || syncState === "saving") return;
     const now = Date.now();
     const needsAutomaticProcessing = (activity: ActivityRecord) => {
-      const retry = backfillRetriesRef.current.get(activity.id);
-      return activity.status === "uploaded"
-        || processingLeaseExpired(activity)
-        || activityThresholdsAreStale(activity, metrics)
-        || (activity.status === "failed" && retry?.kind === "threshold");
+      if (activity.status === "uploaded" || activity.status === "failed") {
+        return activityHasProcessingAttemptRemaining(activity, metrics);
+      }
+      if (activity.status === "processing") {
+        return processingLeaseExpired(activity)
+          && activityHasProcessingAttemptRemaining(activity, metrics);
+      }
+      return activityAnalysisIsStale(activity, metrics)
+        && activityHasProcessingAttemptRemaining(activity, metrics);
     };
     const retryIsReady = (activity: ActivityRecord) => {
       const retry = backfillRetriesRef.current.get(activity.id);
@@ -1226,7 +1289,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     }
 
     pending.forEach((activity) => {
-      const kind: BackfillRetry["kind"] = activityThresholdsAreStale(activity, metrics)
+      const kind: BackfillRetry["kind"] = activityAnalysisIsStale(activity, metrics)
         || backfillRetriesRef.current.get(activity.id)?.kind === "threshold"
         ? "threshold"
         : activity.status === "processing"

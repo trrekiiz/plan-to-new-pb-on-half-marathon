@@ -45,6 +45,7 @@ import {
   type PersistedAdaptivePlan,
 } from "./lib/adaptive-plan";
 import {
+  addIsoDateDays,
   differenceInIsoDateDays,
   formatThaiDate,
   formatThaiDateRange,
@@ -403,6 +404,63 @@ function attachActivityInsights(
   });
 }
 
+const ACTIVITY_MATCHING_HISTORY_DAYS = 42;
+
+type ActivitySessionWindowOptions = {
+  today: IsoDate;
+  hyroxDay: HyroxDay;
+  easyHrLow: number;
+  easyHrHigh: number;
+};
+
+/**
+ * Activity matching needs the plan that existed on the activity date, not
+ * only the seven cards currently visible in the plan view. Include the
+ * current week so proposal matching can use the same deterministic builder.
+ */
+export function buildActivitySessionWindow({
+  today,
+  hyroxDay,
+  easyHrLow,
+  easyHrHigh,
+}: ActivitySessionWindowOptions): AdaptiveSession[] {
+  const historyStart = addIsoDateDays(today, -ACTIVITY_MATCHING_HISTORY_DAYS);
+  const firstWeekStart = startOfIsoWeek(historyStart);
+  const currentWeekStart = startOfIsoWeek(today);
+  const sessions: AdaptiveSession[] = [];
+
+  for (
+    let weekStart = firstWeekStart;
+    weekStart <= currentWeekStart;
+    weekStart = addIsoDateDays(weekStart, 7)
+  ) {
+    sessions.push(...buildWeekSessions({
+      weekStart,
+      hyroxDay,
+      easyHrLow,
+      easyHrHigh,
+    }));
+  }
+
+  return sessions.filter((session) => session.plannedFor >= historyStart);
+}
+
+/**
+ * Accepted adaptations belong only to the live week. Replace every current
+ * calendar slot (rather than merging by workout kind) so matching and manual
+ * selection never show a stale base prescription beside an adapted one.
+ */
+export function replaceCurrentWeekActivitySessions(
+  activityWindow: readonly AdaptiveSession[],
+  currentSessions: readonly AdaptiveSession[],
+): AdaptiveSession[] {
+  const currentDates = new Set(currentSessions.map((session) => session.plannedFor));
+  return [
+    ...activityWindow.filter((session) => !currentDates.has(session.plannedFor)),
+    ...currentSessions,
+  ].sort((left, right) => left.plannedFor.localeCompare(right.plannedFor));
+}
+
 type ActivityActuals = {
   minutes: string;
   distanceKm: string;
@@ -638,9 +696,15 @@ function App() {
     easyHrLow: targets.easyHrLow,
     easyHrHigh: targets.easyHrHigh,
   }), [currentWeekStart, hyroxDay, targets.easyHrHigh, targets.easyHrLow]);
+  const baseActivitySessions = useMemo(() => buildActivitySessionWindow({
+    today,
+    hyroxDay,
+    easyHrLow: targets.easyHrLow,
+    easyHrHigh: targets.easyHrHigh,
+  }), [hyroxDay, targets.easyHrHigh, targets.easyHrLow, today]);
   const proposalActivities = useMemo(
-    () => attachActivityInsights(uploads as ActivityRecord[], baseSessions, metrics),
-    [baseSessions, metrics, uploads],
+    () => attachActivityInsights(uploads as ActivityRecord[], baseActivitySessions, metrics),
+    [baseActivitySessions, metrics, uploads],
   );
   const adaptiveProposal = useMemo(() => buildAdaptivePlanProposal({
     sessions: baseSessions,
@@ -706,9 +770,13 @@ function App() {
     () => applyAdaptivePlan(baseSessions, acceptedProposal),
     [acceptedProposal, baseSessions],
   );
+  const activityMatchingSessions = useMemo(
+    () => replaceCurrentWeekActivitySessions(baseActivitySessions, sessions),
+    [baseActivitySessions, sessions],
+  );
   const activities = useMemo(
-    () => attachActivityInsights(uploads as ActivityRecord[], sessions, metrics),
-    [metrics, sessions, uploads],
+    () => attachActivityInsights(uploads as ActivityRecord[], activityMatchingSessions, metrics),
+    [activityMatchingSessions, metrics, uploads],
   );
   const decisionActivities = useMemo(
     () => activities.filter(
@@ -719,14 +787,14 @@ function App() {
     [activities, cloud.processingActivityIds, metrics],
   );
   const activityPlannedSessions = useMemo<ActivityPlannedSession[]>(
-    () => sessions.map(({ id, plannedFor, title, kind, detail }) => ({
+    () => activityMatchingSessions.map(({ id, plannedFor, title, kind, detail }) => ({
       id,
       plannedFor,
       title,
       kind,
       detail,
     })),
-    [sessions],
+    [activityMatchingSessions],
   );
   const activityActualsBySession = useMemo(
     () => getActivityActualsBySession(activities),
@@ -873,7 +941,7 @@ function App() {
         {view === "today" && <TodayView today={today} todaySession={todaySession} phaseWeekLabel={phaseWeekLabel} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} completedRuns={completedRuns} weeklyRunGoal={weeklyRunGoal} completedSessionIds={completedSessionIds} activityActualsBySession={activityActualsBySession} activities={decisionActivities} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} coachRatings={coachRatings} onSaveCoachRating={cloud.saveCoachRating} morningReadiness={todayReadiness} adaptiveProposal={reviewProposal} adaptiveDecision={reviewDecision} onNavigate={handleNavigate} />}
         {view === "readiness" && <MorningReadinessView cloudEnabled={cloud.configured} latest={cloud.readinessHistory[0] || null} history={cloud.readinessHistory} loading={cloud.syncState === "loading"} onUpload={cloud.uploadReadinessScreenshot} onCreateManualDraft={emptyReadinessDraft} onConfirm={cloud.confirmReadiness} />}
         {view === "plan" && <PlanView today={today} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} checkIns={checkIns} completedSessionIds={completedSessionIds} activityActualsBySession={activityActualsBySession} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} morningReadiness={todayReadiness} adaptiveProposal={reviewProposal} adaptiveDecision={reviewDecision} lockedSessionIds={new Set(cloud.lockedSessionIds)} onAdaptiveDecision={(status) => handleAdaptiveDecision(reviewProposal, status)} onToggleSessionLock={(sessionId, locked) => void cloud.setSessionLocked(sessionId, locked).catch(reportSaveError)} />}
-        {view === "upload" && <ActivityCenter activities={activities} plannedSessions={activityPlannedSessions} processingIds={cloud.processingActivityIds} loading={cloud.syncState === "loading"} error={cloud.cloudError} cloudEnabled={cloud.configured} adaptiveProposal={reviewProposal} onOpenPlan={() => handleNavigate("plan")} onUpload={cloud.uploadActivityFiles} onProcess={cloud.processActivity} onLinkSession={cloud.linkActivityToSession} onRetry={cloud.retryActivity} />}
+        {view === "upload" && <ActivityCenter activities={activities} plannedSessions={activityPlannedSessions} processingIds={cloud.processingActivityIds} loading={cloud.syncState === "loading"} error={cloud.cloudError} cloudEnabled={cloud.configured} adaptiveProposal={adaptiveProposal} onOpenPlan={() => handleNavigate("plan")} onUpload={cloud.uploadActivityFiles} onProcess={cloud.processActivity} onLinkSession={cloud.linkActivityToSession} onRetry={cloud.retryActivity} />}
         {view === "profile" && <ProfileView today={today} metrics={metrics} onSaveThreshold={cloud.saveThreshold} onSaveBenchmark={cloud.saveBenchmark} targets={targets} onSignOut={cloud.session ? () => void cloud.signOut().catch(reportSaveError) : undefined} />}
       </main>
 

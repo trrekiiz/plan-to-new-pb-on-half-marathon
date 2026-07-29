@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   CloudUpload,
   CopyCheck,
+  Database,
   FileBarChart,
   Gauge,
   HeartPulse,
@@ -497,7 +498,25 @@ function SessionMatcher({
 }) {
   const selectId = useId();
   const confidence = normalizedConfidence(activity.matchConfidence);
-  const selectedSession = plannedSessions.find((session) => session.id === proposedSessionId);
+  const activityDate = activity.summary?.activityDate;
+  const sameDateSessions = activityDate
+    ? plannedSessions.filter((session) => session.plannedFor === activityDate)
+    : [];
+  const linkedHistoricalSession = activity.linkedSessionId
+    && !sameDateSessions.some((session) => session.id === activity.linkedSessionId)
+    && activityDate
+    ? {
+        id: activity.linkedSessionId,
+        plannedFor: activityDate,
+        title: `Historical ${activity.linkedSessionId.split(":").at(-1) ?? "activity"}`,
+        kind: activity.linkedSessionId.split(":").at(-1) ?? null,
+        detail: "รายการย้อนหลังที่ยืนยันไว้ก่อนเริ่มแผนปัจจุบัน",
+      }
+    : null;
+  const sessionOptions = linkedHistoricalSession
+    ? [linkedHistoricalSession, ...sameDateSessions]
+    : sameDateSessions;
+  const selectedSession = sessionOptions.find((session) => session.id === proposedSessionId);
   const suggestionPending = Boolean(activity.suggestedSessionId && !activity.linkedSessionId);
   const changed = proposedSessionId !== (activity.linkedSessionId ?? "");
 
@@ -563,7 +582,7 @@ function SessionMatcher({
             className="min-h-12 w-full border border-ink/30 bg-sheet px-3 text-base text-ink outline-none focus:border-ink focus:ring-2 focus:ring-coral disabled:cursor-not-allowed disabled:opacity-60"
           >
             <option value="">ไม่ผูกกับ session · กิจกรรมเพิ่มเติม</option>
-            {plannedSessions.map((session) => (
+            {sessionOptions.map((session) => (
               <option key={session.id} value={session.id}>
                 {formatSessionDate(session.plannedFor)} · {session.title}
               </option>
@@ -650,7 +669,8 @@ function PlanImpactPanel({
           วิเคราะห์ไฟล์แล้ว แต่ยังไม่ใช้เปลี่ยนสัปดาห์นี้
         </h3>
         <p className="mt-2 text-sm leading-6 text-pretty text-ink/60">
-          กิจกรรมอาจอยู่นอกช่วงข้อมูลสด ใช้ Threshold รุ่นเก่า หรือยังต้องจับคู่ session ให้ถูกก่อน ระบบจึงไม่อ้างว่าไฟล์นี้เปลี่ยนตาราง
+          ไฟล์นี้ยังอยู่ในคลังประวัติและเปิดดูผลวิเคราะห์ได้ แต่กิจกรรมอาจอยู่นอกช่วงข้อมูลสด ใช้ Threshold รุ่นเก่า
+          หรือยังต้องจับคู่ session ให้ถูกก่อน ระบบจึงไม่อ้างว่าไฟล์นี้เปลี่ยนตาราง
         </p>
       </section>
     );
@@ -660,14 +680,15 @@ function PlanImpactPanel({
     <section aria-labelledby="plan-impact-heading" className="border border-ink bg-moss p-5 text-sheet sm:p-6">
       <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start">
         <div>
-          <p className="font-display text-xs font-semibold uppercase text-sheet/60">Plan impact · evidence accepted</p>
+          <p className="font-display text-xs font-semibold uppercase text-sheet/60">Plan impact · evidence window</p>
           <h3 id="plan-impact-heading" className="mt-1 font-display text-xl font-semibold text-balance">
             {changes.length > 0
-              ? `ข้อมูลชุดล่าสุดเสนอปรับ ${changes.length} session`
+              ? `หลักฐานรวมล่าสุดเสนอปรับ ${changes.length} session`
               : "กิจกรรมนี้เข้าโมเดลแล้ว และแผนยังเดิม"}
           </h3>
           <p className="mt-2 text-sm leading-6 text-pretty text-sheet/75">
-            ระบบรวมไฟล์นี้กับ Morning Readiness และ post-run check-in ก่อนตัดสินใจ ไม่เปลี่ยนตารางเงียบ ๆ
+            ไฟล์นี้อยู่ในชุดข้อมูลที่ระบบตรวจร่วมกับ Morning Readiness และ post-run check-in
+            ข้อเสนอด้านล่างอาจเกิดจากสัญญาณเดียวหรือหลายรายการร่วมกัน และจะไม่ถูกใช้เงียบ ๆ
           </p>
         </div>
         <span className="w-fit border border-sheet/30 px-3 py-2 text-xs tabular-nums">
@@ -980,6 +1001,15 @@ function ActivityDetail({
           />
         ) : activity.summary ? (
           <>
+            {activity.reanalysisLastError && (
+              <div role="alert" className="border-l-4 border-coral bg-coral/10 px-4 py-3 text-sm leading-6 text-pretty text-ink">
+                ระบบยังใช้ผลวิเคราะห์รุ่นล่าสุดที่สำเร็จอยู่ จึงไม่ทำข้อมูลเดิมหาย
+                แต่การคำนวณรอบใหม่ยังไม่สำเร็จ
+                {activity.reanalysisAttemptCount
+                  ? ` · ลองแล้ว ${activity.reanalysisAttemptCount}/5 ครั้ง`
+                  : ""}
+              </div>
+            )}
             <SummaryMetrics summary={activity.summary} />
             {activity.duplicateOfFileId ? (
               <DuplicateNotice />
@@ -1056,6 +1086,19 @@ export function ActivityCenter({
     ? proposedSessions[selectedActivity.id] ?? selectedActivity.linkedSessionId ?? selectedActivity.suggestedSessionId ?? ""
     : "";
   const visibleError = localError || error;
+  const analyzedCount = activities.filter((activity) => activity.status === "ready").length;
+  const archivePendingCount = activities.filter(
+    (activity) =>
+      activity.status === "uploaded"
+      || activity.status === "processing"
+      || processingIds.includes(activity.id),
+  ).length;
+  const archiveFailedCount = activities.filter(
+    (activity) => activity.status === "failed" || Boolean(activity.reanalysisLastError),
+  ).length;
+  const archiveComplete = activities.length > 0
+    && archivePendingCount === 0
+    && archiveFailedCount === 0;
 
   function handleSelectActivity(activityId: string) {
     setInternalSelectedActivityId(activityId);
@@ -1148,46 +1191,93 @@ export function ActivityCenter({
         ) : activities.length === 0 ? (
           <EmptyState onUpload={openFilePicker} />
         ) : selectedActivity && selectedStatus ? (
-          <div className="grid gap-5 xl:grid-cols-[19rem_minmax(0,1fr)]">
-            <ActivityList
-              activities={activities}
-              processingIds={processingIds}
-              selectedActivityId={selectedActivity.id}
-              onSelect={handleSelectActivity}
-            />
-            <ActivityDetail
-              activity={selectedActivity}
-              status={selectedStatus}
-              plannedSessions={plannedSessions}
-              proposedSessionId={proposedSessionId}
-              pendingAction={pendingAction}
-              activelyProcessing={selectedActivelyProcessing}
-              onProposedSessionChange={(sessionId) => {
-                setProposedSessions((current) => ({ ...current, [selectedActivity.id]: sessionId }));
-                setLocalError("");
-              }}
-              onProcess={() => void runActivityAction("process", () => onProcess(selectedActivity.id))}
-              onRetry={() => void runActivityAction("retry", () => onRetry(selectedActivity.id))}
-              onConfirmSession={() => void runActivityAction("link", async () => {
-                await onLinkSession(selectedActivity.id, proposedSessionId || null);
-                setProposedSessions((current) => {
-                  const next = { ...current };
-                  delete next[selectedActivity.id];
-                  return next;
-                });
-              })}
-              onUnlinkSession={() => void runActivityAction("link", async () => {
-                await onLinkSession(selectedActivity.id, null);
-                setProposedSessions((current) => {
-                  const next = { ...current };
-                  delete next[selectedActivity.id];
-                  return next;
-                });
-              })}
-              adaptiveProposal={adaptiveProposal}
-              onOpenPlan={onOpenPlan}
-            />
-          </div>
+          <>
+            <section
+              aria-live="polite"
+              className={cn(
+                "mb-5 grid gap-3 border p-4 sm:grid-cols-[auto_minmax(0,1fr)_auto] sm:items-center sm:p-5",
+                archiveFailedCount > 0
+                  ? "border-coral bg-coral/10"
+                  : archiveComplete
+                    ? "border-moss bg-moss text-sheet"
+                    : "border-ink bg-sheet",
+              )}
+            >
+              <div
+                className={cn(
+                  "grid size-10 place-items-center",
+                  archiveComplete ? "bg-sheet text-moss" : "bg-ink text-sheet",
+                )}
+              >
+                <Database aria-hidden="true" className="size-5" />
+              </div>
+              <div>
+                <h3 className="font-display text-base font-semibold text-balance">
+                  {archiveComplete
+                    ? "วิเคราะห์คลังกิจกรรมเดิมครบแล้ว"
+                    : archiveFailedCount > 0
+                      ? `มี ${archiveFailedCount} ไฟล์ที่ต้องตรวจซ้ำ`
+                      : `กำลังวิเคราะห์ข้อมูลเดิมอีก ${archivePendingCount} ไฟล์`}
+                </h3>
+                <p
+                  className={cn(
+                    "mt-1 text-sm leading-6 text-pretty",
+                    archiveComplete ? "text-sheet/70" : "text-ink/60",
+                  )}
+                >
+                  ไฟล์เดิมจะถูกอ่านจาก Private cloud อัตโนมัติ ไม่ต้องอัปโหลดซ้ำ
+                </p>
+              </div>
+              <span
+                className={cn(
+                  "w-fit border px-3 py-2 text-xs tabular-nums",
+                  archiveComplete ? "border-sheet/30" : "border-ink/20",
+                )}
+              >
+                {analyzedCount}/{activities.length} analyzed
+              </span>
+            </section>
+            <div className="grid gap-5 xl:grid-cols-[19rem_minmax(0,1fr)]">
+              <ActivityList
+                activities={activities}
+                processingIds={processingIds}
+                selectedActivityId={selectedActivity.id}
+                onSelect={handleSelectActivity}
+              />
+              <ActivityDetail
+                activity={selectedActivity}
+                status={selectedStatus}
+                plannedSessions={plannedSessions}
+                proposedSessionId={proposedSessionId}
+                pendingAction={pendingAction}
+                activelyProcessing={selectedActivelyProcessing}
+                onProposedSessionChange={(sessionId) => {
+                  setProposedSessions((current) => ({ ...current, [selectedActivity.id]: sessionId }));
+                  setLocalError("");
+                }}
+                onProcess={() => void runActivityAction("process", () => onProcess(selectedActivity.id))}
+                onRetry={() => void runActivityAction("retry", () => onRetry(selectedActivity.id))}
+                onConfirmSession={() => void runActivityAction("link", async () => {
+                  await onLinkSession(selectedActivity.id, proposedSessionId || null);
+                  setProposedSessions((current) => {
+                    const next = { ...current };
+                    delete next[selectedActivity.id];
+                    return next;
+                  });
+                })}
+                onUnlinkSession={() => void runActivityAction("link", async () => {
+                  await onLinkSession(selectedActivity.id, null);
+                  setProposedSessions((current) => {
+                    const next = { ...current };
+                    delete next[selectedActivity.id];
+                    return next;
+                  });
+                })}
+                adaptiveProposal={adaptiveProposal}
+                onOpenPlan={onOpenPlan}
+              />
+            </div>
+          </>
         ) : (
           <div role="alert" className="border border-coral bg-coral/10 p-5 text-sm text-ink">
             ไม่พบกิจกรรมที่เลือก กรุณาเลือกรายการใหม่

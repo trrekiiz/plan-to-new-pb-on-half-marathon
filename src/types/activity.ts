@@ -1,5 +1,7 @@
 export type ActivityFileType = "fit" | "gpx" | "tcx";
 
+export const CURRENT_ACTIVITY_ANALYZER_VERSION = "activity-parser-v1" as const;
+
 export type ActivityThresholds = {
   hrMax: number;
   ltHr: number;
@@ -114,7 +116,7 @@ export type ActivityAnalysis = {
  */
 export type ActivitySummary = {
   schemaVersion: 1;
-  analyzerVersion: "activity-parser-v1";
+  analyzerVersion: typeof CURRENT_ACTIVITY_ANALYZER_VERSION;
   sourceSha256: string;
   sourceFormat: ActivityFileType;
   thresholds: ActivityThresholdSnapshot;
@@ -168,6 +170,16 @@ export type ActivityRecord = {
   processingStartedAt?: string | null;
   processingLeaseExpiresAt?: string | null;
   processingAttemptCount?: number;
+  analysisVersion?: string | null;
+  analysisRevision?: number | null;
+  reanalysisTarget?: {
+    analyzerVersion?: string;
+    schemaVersion?: number;
+    thresholds?: Partial<ActivityThresholdSnapshot>;
+  } | null;
+  reanalysisAttemptCount?: number;
+  reanalysisLastError?: string | null;
+  reanalysisFailedAt?: string | null;
   parseError?: string | null;
   summary?: ActivitySummary | null;
   feedback?: {
