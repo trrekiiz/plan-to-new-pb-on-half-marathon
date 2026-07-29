@@ -481,6 +481,7 @@ function SessionMatcher({
   busy,
   onSelect,
   onConfirm,
+  onUnlink,
 }: {
   activity: ActivityRecord;
   plannedSessions: readonly ActivityPlannedSession[];
@@ -488,6 +489,7 @@ function SessionMatcher({
   busy: boolean;
   onSelect: (sessionId: string) => void;
   onConfirm: () => void;
+  onUnlink: () => void;
 }) {
   const selectId = useId();
   const confidence = normalizedConfidence(activity.matchConfidence);
@@ -516,12 +518,31 @@ function SessionMatcher({
               ระบบเสนอรายการนี้{confidence !== null ? ` · มั่นใจ ${Math.round(confidence)}%` : ""}
             </p>
           )}
+          {activity.linkedSessionId && activity.linkSource === "auto" && activity.matchReason && (
+            <p className="mt-3 text-xs leading-5 text-pretty text-ink/50">
+              {activity.matchReason}
+            </p>
+          )}
         </div>
         {activity.linkedSessionId && (
-          <span className="inline-flex min-h-8 items-center gap-1.5 self-start bg-moss px-3 text-xs font-medium text-sheet">
-            <Check aria-hidden="true" className="size-4" />
-            ยืนยันแล้ว
-          </span>
+          <div className="grid justify-items-start gap-2 md:justify-items-end">
+            <span className="inline-flex min-h-8 items-center gap-1.5 self-start bg-moss px-3 text-xs font-medium text-sheet">
+              <Check aria-hidden="true" className="size-4" />
+              {activity.linkSource === "auto"
+                ? `จับคู่อัตโนมัติ${confidence !== null ? ` · ${Math.round(confidence)}%` : ""}`
+                : "ยืนยันแล้ว"}
+            </span>
+            {activity.linkSource === "auto" && (
+              <button
+                type="button"
+                onClick={onUnlink}
+                disabled={busy}
+                className="min-h-11 text-xs font-semibold underline decoration-ink/30 underline-offset-4 outline-none hover:decoration-ink focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                ยกเลิกการจับคู่อัตโนมัติ
+              </button>
+            )}
+          </div>
         )}
       </div>
 
@@ -808,6 +829,7 @@ function ActivityDetail({
   onProcess,
   onRetry,
   onConfirmSession,
+  onUnlinkSession,
 }: {
   activity: ActivityRecord;
   status: ActivityProcessingStatus;
@@ -819,6 +841,7 @@ function ActivityDetail({
   onProcess: () => void;
   onRetry: () => void;
   onConfirmSession: () => void;
+  onUnlinkSession: () => void;
 }) {
   const startedAt = activity.summary?.startTime;
   const statusInfo = statusPresentation[status];
@@ -872,6 +895,7 @@ function ActivityDetail({
                   busy={pendingAction === "link"}
                   onSelect={onProposedSessionChange}
                   onConfirm={onConfirmSession}
+                  onUnlink={onUnlinkSession}
                 />
                 <FeedbackPanel feedback={activity.feedback} />
               </>
@@ -978,9 +1002,9 @@ export function ActivityCenter({
         <header className="mb-6 flex flex-col gap-5 border-b border-ink/25 pb-6 md:flex-row md:items-end md:justify-between">
           <div className="max-w-3xl">
             <p className="font-display text-xs font-semibold uppercase text-coral">Activity center</p>
-            <h1 className="mt-2 font-display text-3xl font-semibold text-balance sm:text-4xl">
+            <h2 className="mt-2 font-display text-3xl font-semibold text-balance sm:text-4xl">
               จากไฟล์กิจกรรม สู่ข้อมูลที่ใช้ตัดสินใจ
-            </h1>
+            </h2>
             <p className="mt-3 text-sm leading-6 text-pretty text-ink/60 sm:text-base">
               ทุกไฟล์ต้องมีสถานะชัด อ่าน metrics ได้ จับคู่กับตาราง และสร้าง feedback จากข้อมูลจริง
             </p>
@@ -1041,6 +1065,14 @@ export function ActivityCenter({
               onRetry={() => void runActivityAction("retry", () => onRetry(selectedActivity.id))}
               onConfirmSession={() => void runActivityAction("link", async () => {
                 await onLinkSession(selectedActivity.id, proposedSessionId || null);
+                setProposedSessions((current) => {
+                  const next = { ...current };
+                  delete next[selectedActivity.id];
+                  return next;
+                });
+              })}
+              onUnlinkSession={() => void runActivityAction("link", async () => {
+                await onLinkSession(selectedActivity.id, null);
                 setProposedSessions((current) => {
                   const next = { ...current };
                   delete next[selectedActivity.id];

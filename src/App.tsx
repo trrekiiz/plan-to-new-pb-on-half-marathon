@@ -16,20 +16,34 @@ import {
   HeartPulse,
   LayoutDashboard,
   LoaderCircle,
+  LockKeyhole,
   LogOut,
   Plus,
+  RotateCcw,
+  ShieldCheck,
   Sparkles,
   Sunrise,
+  TrendingUp,
+  UnlockKeyhole,
   UserRound,
   X,
   Zap,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ActivityCenter } from "./components/ActivityCenter";
 import { getReadinessSuggestion, MorningReadinessView } from "./components/MorningReadinessView";
 import { useTrainingCloud } from "./hooks/useTrainingCloud";
 import { getActivityFeedback } from "./lib/activity-feedback";
+import {
+  applyAdaptivePlan,
+  activityUsesCurrentThresholds,
+  buildAdaptivePlanProposal,
+  type AdaptivePlanProposal,
+  type AdaptivePlanStatus,
+  type AdaptiveSession,
+  type PersistedAdaptivePlan,
+} from "./lib/adaptive-plan";
 import {
   differenceInIsoDateDays,
   formatThaiDate,
@@ -45,7 +59,7 @@ import {
   type IsoDate,
   type TrainingPhase,
 } from "./lib/training-calendar";
-import { buildWeekSessions, getTodaySession, type PlannedSession } from "./lib/training-plan";
+import { buildWeekSessions, getTodaySession, type SessionPrescription } from "./lib/training-plan";
 import { cn } from "./lib/utils";
 import { emptyReadinessDraft, type DailyReadiness } from "./types/readiness";
 import type { ActivityPlannedSession, ActivityRecord } from "./types/activity";
@@ -59,7 +73,7 @@ import type {
 } from "./types/training";
 
 type View = "today" | "readiness" | "plan" | "upload" | "profile";
-type Session = PlannedSession;
+type Session = AdaptiveSession;
 type SessionKind = Session["kind"];
 
 type CoachPreferenceModel = {
@@ -283,6 +297,11 @@ function sessionKindFromId(sessionId: string | null | undefined): WorkoutKind | 
     : null;
 }
 
+function effectiveActivitySessionId(activity: ActivityRecord) {
+  if (activity.linkedSessionId) return activity.linkedSessionId;
+  return (activity.matchConfidence ?? 0) >= 95 ? activity.suggestedSessionId ?? null : null;
+}
+
 function isDuplicateActivity(activity: ActivityRecord) {
   return Boolean(
     (activity as ActivityRecord & { duplicateOfFileId?: string | null }).duplicateOfFileId,
@@ -304,20 +323,69 @@ function isSessionCompatibleWithActivity(session: Session, activity: ActivityRec
   return false;
 }
 
+function getActivityMatchConfidence(session: Session, activity: ActivityRecord) {
+  if (!activity.summary) return 0;
+  const summary = activity.summary;
+  const plannedMinutes = session.prescription.durationRangeMinutes
+    ? (session.prescription.durationRangeMinutes[0] + session.prescription.durationRangeMinutes[1]) / 2
+    : session.prescription.durationMinutes;
+  const actualMinutes = (summary.movingSeconds || summary.durationSeconds) / 60;
+  const durationRatio = plannedMinutes ? actualMinutes / plannedMinutes : null;
+  let confidence = 74;
+
+  if (durationRatio !== null) {
+    if (durationRatio >= 0.8 && durationRatio <= 1.25) confidence += 14;
+    else if (durationRatio >= 0.65 && durationRatio <= 1.4) confidence += 8;
+  }
+
+  const heartRateCoverage = summary.durationSeconds > 0
+    ? summary.analysis.recordedHeartRateSeconds / summary.durationSeconds
+    : 0;
+  if (session.kind === "easy" || session.kind === "long") {
+    if (
+      heartRateCoverage >= 0.6
+      && (summary.analysis.easyHeartRatePercent ?? 0) >= 60
+      && (summary.analysis.aboveEasyHeartRatePercent ?? 100) <= 20
+    ) confidence += 14;
+  } else if (session.kind === "quality") {
+    if (
+      heartRateCoverage >= 0.6
+      && (summary.analysis.aboveEasyHeartRatePercent ?? 0) >= 20
+    ) confidence += 12;
+  } else if (session.kind === "hyrox") {
+    confidence += durationRatio !== null && durationRatio >= 0.65 && durationRatio <= 1.4 ? 14 : 6;
+  } else if (session.kind === "race") {
+    confidence += 10;
+  }
+
+  return Math.min(98, confidence);
+}
+
 function attachActivityInsights(
   uploads: readonly ActivityRecord[],
   sessions: readonly Session[],
+  metrics: AthleteMetrics,
 ): ActivityRecord[] {
   return uploads.map((activity) => {
     if (activity.status !== "ready" || !activity.summary || isDuplicateActivity(activity)) {
       return activity;
     }
+    if (!activityUsesCurrentThresholds(activity, metrics)) {
+      return {
+        ...activity,
+        feedback: null,
+        suggestedSessionId: null,
+        matchConfidence: null,
+      };
+    }
 
-    const candidates = activity.linkedSessionId
+    const candidates = activity.linkedSessionId || activity.autoMatchDismissedAt
       ? []
       : sessions.filter((session) => isSessionCompatibleWithActivity(session, activity));
     const suggestion = candidates.length === 1 ? candidates[0] : null;
-    const effectiveSessionId = activity.linkedSessionId ?? suggestion?.id ?? null;
+    const matchConfidence = suggestion ? getActivityMatchConfidence(suggestion, activity) : null;
+    const effectiveSessionId = activity.linkedSessionId
+      ?? (matchConfidence !== null && matchConfidence >= 95 ? suggestion?.id ?? null : null);
     const feedback = getActivityFeedback(
       activity.summary,
       sessionKindFromId(effectiveSessionId),
@@ -327,7 +395,7 @@ function attachActivityInsights(
       ...activity,
       feedback,
       suggestedSessionId: suggestion?.id ?? null,
-      matchConfidence: suggestion ? 96 : null,
+      matchConfidence,
     };
   });
 }
@@ -388,7 +456,7 @@ function getLocalCoachFeedback(
     ?? (latestActivity?.summary
       ? getActivityFeedback(
         latestActivity.summary,
-        sessionKindFromId(latestActivity.linkedSessionId ?? latestActivity.suggestedSessionId),
+        sessionKindFromId(effectiveActivitySessionId(latestActivity)),
       )
       : null);
   const recommendationId = latest?.completedAt
@@ -413,7 +481,7 @@ function getLocalCoachFeedback(
     .filter((pace): pace is number => pace !== null && Number.isFinite(pace));
   const objectivePaceSamples = analyzedActivities
     .filter((activity) => {
-      const kind = sessionKindFromId(activity.linkedSessionId ?? activity.suggestedSessionId);
+      const kind = sessionKindFromId(effectiveActivitySessionId(activity));
       return (kind === "easy" || kind === "long")
         && activity.feedback?.level === "on_target";
     })
@@ -546,6 +614,7 @@ function getLocalCoachFeedback(
 
 function App() {
   const [view, setView] = useState<View>("today");
+  const autoLinkAttemptedRef = useRef(new Set<string>());
   const today = useBangkokToday();
   const currentWeekStart = startOfIsoWeek(today);
   const calendarNow = useMemo(() => bangkokNoon(today), [today]);
@@ -555,15 +624,87 @@ function App() {
     (entry) => entry.readinessDate === today,
   ) || null;
   const targets = useMemo(() => getTrainingTargets(metrics), [metrics]);
-  const sessions = useMemo(() => buildWeekSessions({
+  const baseSessions = useMemo(() => buildWeekSessions({
     weekStart: currentWeekStart,
     hyroxDay,
     easyHrLow: targets.easyHrLow,
     easyHrHigh: targets.easyHrHigh,
   }), [currentWeekStart, hyroxDay, targets.easyHrHigh, targets.easyHrLow]);
   const activities = useMemo(
-    () => attachActivityInsights(uploads as ActivityRecord[], sessions),
-    [sessions, uploads],
+    () => attachActivityInsights(uploads as ActivityRecord[], baseSessions, metrics),
+    [baseSessions, metrics, uploads],
+  );
+  const decisionActivities = useMemo(
+    () => activities.filter(
+      (activity) =>
+        !cloud.processingActivityIds.includes(activity.id)
+        && activityUsesCurrentThresholds(activity, metrics),
+    ),
+    [activities, cloud.processingActivityIds, metrics],
+  );
+  const adaptiveProposal = useMemo(() => buildAdaptivePlanProposal({
+    sessions: baseSessions,
+    activities,
+    checkIns,
+    readinessHistory: cloud.readinessHistory,
+    metrics,
+    today,
+    lockedSessionIds: cloud.lockedSessionIds,
+  }), [
+    activities,
+    baseSessions,
+    checkIns,
+    cloud.lockedSessionIds,
+    cloud.readinessHistory,
+    metrics,
+    today,
+  ]);
+  const adaptiveDecision = useMemo(
+    () => cloud.adaptivePlans.find(
+      (plan) => plan.proposal.recommendationKey === adaptiveProposal.recommendationKey,
+    ) ?? null,
+    [adaptiveProposal.recommendationKey, cloud.adaptivePlans],
+  );
+  const latestPlanMutation = useMemo(
+    () => [...cloud.adaptivePlans]
+      .filter((plan) => plan.status === "accepted" || plan.status === "reverted")
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0] ?? null,
+    [cloud.adaptivePlans],
+  );
+  const activeAcceptedPlan = latestPlanMutation?.status === "accepted"
+    && latestPlanMutation.proposal.weekStart === currentWeekStart
+    && latestPlanMutation.proposal.baseFingerprint === adaptiveProposal.baseFingerprint
+    && latestPlanMutation.proposal.changes.some((change) => change.plannedFor >= today)
+    ? latestPlanMutation
+    : null;
+  const activeMatchesCurrentProposal = activeAcceptedPlan?.proposal.recommendationKey
+    === adaptiveProposal.recommendationKey;
+  const retainAcceptedRevision = Boolean(
+    activeAcceptedPlan
+    && (
+      activeMatchesCurrentProposal
+      || !adaptiveProposal.actionable
+      || (
+        adaptiveDecision?.status === "dismissed"
+        && !adaptiveProposal.safetyLocked
+      )
+    )
+    && adaptiveDecision?.status !== "reverted",
+  );
+  const acceptedProposal = retainAcceptedRevision ? activeAcceptedPlan?.proposal ?? null : null;
+  const showActiveRevision = Boolean(
+    acceptedProposal
+    && activeAcceptedPlan
+    && (
+      !adaptiveProposal.actionable
+      || adaptiveDecision?.status === "dismissed"
+    ),
+  );
+  const reviewProposal = showActiveRevision ? activeAcceptedPlan!.proposal : adaptiveProposal;
+  const reviewDecision = showActiveRevision ? activeAcceptedPlan : adaptiveDecision;
+  const sessions = useMemo(
+    () => applyAdaptivePlan(baseSessions, acceptedProposal),
+    [acceptedProposal, baseSessions],
   );
   const activityPlannedSessions = useMemo<ActivityPlannedSession[]>(
     () => sessions.map(({ id, plannedFor, title, kind, detail }) => ({
@@ -612,6 +753,32 @@ function App() {
     [sessions],
   );
 
+  useEffect(() => {
+    if (!cloud.session || !cloud.dataReady) return;
+    const eligible = decisionActivities.filter((activity) =>
+      activity.status === "ready"
+      && Boolean(activity.summary)
+      && !activity.linkedSessionId
+      && !activity.autoMatchDismissedAt
+      && !isDuplicateActivity(activity)
+      && Boolean(activity.suggestedSessionId)
+      && (activity.matchConfidence ?? 0) >= 95
+      && !autoLinkAttemptedRef.current.has(activity.id));
+
+    eligible.forEach((activity) => {
+      const sessionId = activity.suggestedSessionId;
+      if (!sessionId) return;
+      autoLinkAttemptedRef.current.add(activity.id);
+      void cloud.linkActivityToSession(activity.id, sessionId, {
+        source: "auto",
+        confidence: activity.matchConfidence,
+        reason: "วันที่ ชนิดกิจกรรม เวลา และ effort ตรงกับ prescription เดียวในตาราง",
+      }).catch((error) => {
+        reportSaveError(error);
+      });
+    });
+  }, [cloud.dataReady, cloud.linkActivityToSession, cloud.session, decisionActivities]);
+
   function handleNavigate(nextView: View) {
     setView(nextView);
     const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -620,6 +787,18 @@ function App() {
 
   function reportSaveError(error: unknown) {
     toast.error(error instanceof Error ? error.message : "บันทึกขึ้น cloud ไม่สำเร็จ");
+  }
+
+  async function handleAdaptiveDecision(proposal: AdaptivePlanProposal, status: AdaptivePlanStatus) {
+    try {
+      await cloud.saveAdaptivePlanDecision(proposal, status);
+      if (status === "accepted") toast.success("ใช้แผนที่ปรับแล้ว");
+      if (status === "dismissed") toast.success("คงแผนเดิมสำหรับข้อเสนอนี้");
+      if (status === "reverted") toast.success("ย้อนกลับเป็นแผนเดิมแล้ว");
+    } catch (error) {
+      reportSaveError(error);
+      throw error;
+    }
   }
 
   if (!cloud.authReady || (cloud.configured && cloud.session && !cloud.dataReady)) {
@@ -632,7 +811,7 @@ function App() {
 
   return (
     <div className="min-h-dvh bg-paper text-ink lg:grid lg:grid-cols-[17rem_minmax(0,1fr)]">
-      <Sidebar currentView={view} onNavigate={handleNavigate} />
+      <Sidebar currentView={view} today={today} onNavigate={handleNavigate} />
 
       <main className="min-w-0 pb-[calc(7rem+env(safe-area-inset-bottom))] lg:pb-10">
         <header className="flex items-center justify-between border-b border-ink/15 px-5 py-4 sm:px-8 lg:px-10">
@@ -667,11 +846,11 @@ function App() {
 
         <CloudStatusBar configured={cloud.configured} state={cloud.syncState} error={cloud.cloudError} />
 
-        {view === "today" && <TodayView today={today} todaySession={todaySession} phaseWeekLabel={phaseWeekLabel} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} completedRuns={completedRuns} weeklyRunGoal={weeklyRunGoal} completedSessionIds={completedSessionIds} activityActualsBySession={activityActualsBySession} activities={activities} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} coachRatings={coachRatings} onSaveCoachRating={cloud.saveCoachRating} morningReadiness={todayReadiness} onNavigate={handleNavigate} />}
+        {view === "today" && <TodayView today={today} todaySession={todaySession} phaseWeekLabel={phaseWeekLabel} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} completedRuns={completedRuns} weeklyRunGoal={weeklyRunGoal} completedSessionIds={completedSessionIds} activityActualsBySession={activityActualsBySession} activities={decisionActivities} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} coachRatings={coachRatings} onSaveCoachRating={cloud.saveCoachRating} morningReadiness={todayReadiness} adaptiveProposal={reviewProposal} adaptiveDecision={reviewDecision} onNavigate={handleNavigate} />}
         {view === "readiness" && <MorningReadinessView cloudEnabled={cloud.configured} latest={cloud.readinessHistory[0] || null} history={cloud.readinessHistory} loading={cloud.syncState === "loading"} onUpload={cloud.uploadReadinessScreenshot} onCreateManualDraft={emptyReadinessDraft} onConfirm={cloud.confirmReadiness} />}
-        {view === "plan" && <PlanView today={today} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} checkIns={checkIns} completedSessionIds={completedSessionIds} activityActualsBySession={activityActualsBySession} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} morningReadiness={todayReadiness} />}
+        {view === "plan" && <PlanView today={today} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} checkIns={checkIns} completedSessionIds={completedSessionIds} activityActualsBySession={activityActualsBySession} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} morningReadiness={todayReadiness} adaptiveProposal={reviewProposal} adaptiveDecision={reviewDecision} lockedSessionIds={new Set(cloud.lockedSessionIds)} onAdaptiveDecision={(status) => handleAdaptiveDecision(reviewProposal, status)} onToggleSessionLock={(sessionId, locked) => void cloud.setSessionLocked(sessionId, locked).catch(reportSaveError)} />}
         {view === "upload" && <ActivityCenter activities={activities} plannedSessions={activityPlannedSessions} processingIds={cloud.processingActivityIds} loading={cloud.syncState === "loading"} error={cloud.cloudError} cloudEnabled={cloud.configured} onUpload={cloud.uploadActivityFiles} onProcess={cloud.processActivity} onLinkSession={cloud.linkActivityToSession} onRetry={cloud.retryActivity} />}
-        {view === "profile" && <ProfileView today={today} metrics={metrics} onSaveThreshold={cloud.saveThreshold} onSaveBenchmark={cloud.saveBenchmark} targets={targets} />}
+        {view === "profile" && <ProfileView today={today} metrics={metrics} onSaveThreshold={cloud.saveThreshold} onSaveBenchmark={cloud.saveBenchmark} targets={targets} onSignOut={cloud.session ? () => void cloud.signOut().catch(reportSaveError) : undefined} />}
       </main>
 
       <MobileNav currentView={view} onNavigate={handleNavigate} />
@@ -767,7 +946,14 @@ function CloudStatusBar({ configured, state, error }: { configured: boolean; sta
   );
 }
 
-function Sidebar({ currentView, onNavigate }: { currentView: View; onNavigate: (view: View) => void }) {
+function Sidebar({ currentView, today, onNavigate }: { currentView: View; today: IsoDate; onNavigate: (view: View) => void }) {
+  const races = getRaceCountdowns(bangkokNoon(today));
+  const goalRace = races.find((race) => race.role === "Race A") ?? races.at(-1);
+  const phases = getTrainingPhases(bangkokNoon(today));
+  const planStart = phases[0]?.startDate ?? today;
+  const totalPlanDays = goalRace ? Math.max(1, differenceInIsoDateDays(planStart, goalRace.date)) : 1;
+  const daysUntilRace = goalRace ? Math.max(0, goalRace.daysUntil) : 0;
+  const planProgress = Math.max(0, Math.min(100, ((totalPlanDays - daysUntilRace) / totalPlanDays) * 100));
   return (
     <aside className="hidden min-h-dvh flex-col bg-ink px-5 py-6 text-sheet lg:flex">
       <div className="flex items-center gap-3 border-b border-sheet/15 pb-6">
@@ -804,12 +990,19 @@ function Sidebar({ currentView, onNavigate }: { currentView: View; onNavigate: (
 
       <div className="mt-auto border-t border-sheet/15 pt-6">
         <p className="font-display text-xs font-semibold uppercase text-coral">Race day</p>
-        <p className="mt-2 font-display text-4xl font-semibold tabular-nums">153</p>
+        <p className="mt-2 font-display text-4xl font-semibold tabular-nums">{daysUntilRace}</p>
         <p className="text-sm text-sheet/55">วันถึง Bangsaen21</p>
-        <div className="mt-5 h-1.5 bg-sheet/15" aria-label="ความคืบหน้าสู่วันแข่ง">
-          <div className="h-full w-[6%] bg-coral" />
+        <div
+          className="mt-5 h-1.5 bg-sheet/15"
+          role="progressbar"
+          aria-label="ความคืบหน้าสู่วันแข่ง"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(planProgress)}
+        >
+          <div className="h-full bg-coral" style={{ width: `${planProgress}%` }} />
         </div>
-        <p className="mt-2 text-xs text-sheet/40">20 ธันวาคม 2026</p>
+        <p className="mt-2 text-xs text-sheet/40">{goalRace ? formatThaiDate(goalRace.date) : "รอวันแข่ง"}</p>
       </div>
     </aside>
   );
@@ -877,6 +1070,44 @@ function getTodayGuidance(session: Session | null, targets: TrainingTargets): {
         "เปิดตารางเพื่อตรวจช่วงแผนและวันที่",
         "ไม่ใช้เซสชันของเมื่อวานแทนวันนี้",
         "หากมีอาการเจ็บให้พักและประเมินอาการก่อน",
+      ],
+    };
+  }
+
+  if (session.prescription.execution === "skip") {
+    return {
+      badge: "Safety hold",
+      title: "พัก session นี้ก่อน",
+      body: `${session.detail} ระบบพักงานตาม pain / illness signal ที่บันทึกไว้ ไม่ต้องชดเชยในวันเดียวกัน`,
+      metrics: [
+        { label: "การซ้อม", value: "พัก", unit: "ตาม safety gate", icon: ShieldCheck },
+        { label: "งานหนัก", value: "0", unit: "ครั้งวันนี้", icon: Zap },
+        { label: "เช็กอาการ", value: "ก่อน", unit: "กลับมาซ้อม", icon: HeartPulse },
+      ],
+      rules: [
+        "ไม่เริ่ม HYROX, race หรือ run ตาม session เดิม",
+        "ไม่ย้ายงานนี้ไปพรุ่งนี้โดยอัตโนมัติ",
+        "บันทึกอาการซ้ำเมื่อสถานะเปลี่ยน",
+        "อาการเจ็บเฉียบพลันหรือผิดปกติควรประเมินกับผู้เชี่ยวชาญ",
+      ],
+    };
+  }
+
+  if (session.adaptation?.decision === "deintensify") {
+    return {
+      badge: "Adapted · Easy only",
+      title: `${session.title} ลดเป็น Easy`,
+      body: `${session.detail} วันนี้ตัดเป้าความเร็วเดิมออกและคุม effort เพื่อเว้นระยะจากงานหนัก`,
+      metrics: [
+        { label: "หัวใจ", value: `${targets.easyHrLow}–${targets.easyHrHigh}`, unit: "bpm", icon: HeartPulse },
+        { label: "กำลัง", value: `${targets.easyPowerLow}–${targets.easyPowerHigh}`, unit: "watt", icon: Zap },
+        { label: "ความรู้สึก", value: "2–3", unit: "RPE", icon: Gauge },
+      ],
+      rules: [
+        "ไม่ทำ rep, tempo หรือเร่งปิดงาน",
+        "พูดเป็นประโยคยาวได้ตลอด",
+        `HR เกิน ${targets.easyHrHigh + 2} ต่อเนื่อง ให้เดิน 1 นาที`,
+        "จบตามเวลาที่ปรับแล้ว แม้รู้สึกว่ายังทำต่อได้",
       ],
     };
   }
@@ -976,6 +1207,80 @@ function getTodayGuidance(session: Session | null, targets: TrainingTargets): {
   };
 }
 
+function formatPrescription(value: SessionPrescription) {
+  if (value.execution === "skip") return "พัก / งด session";
+  const duration = value.durationRangeMinutes
+    ? `${value.durationRangeMinutes[0]}–${value.durationRangeMinutes[1]} นาที`
+    : value.durationMinutes
+      ? `${value.durationMinutes} นาที`
+      : null;
+  const heartRate = value.heartRateRange
+    ? `HR ${value.heartRateRange[0]}–${value.heartRateRange[1]}`
+    : null;
+  const rpe = value.rpeRange ? `RPE ${value.rpeRange[0]}–${value.rpeRange[1]}` : null;
+  return [duration, heartRate, rpe].filter(Boolean).join(" · ") || "ทำตาม effort ของ session";
+}
+
+function adaptiveDecisionLabel(decision: AdaptivePlanStatus | null) {
+  if (decision === "accepted") return "ใช้งานอยู่";
+  if (decision === "dismissed") return "คงแผนเดิม";
+  if (decision === "reverted") return "ย้อนกลับแล้ว";
+  return "รอตรวจสอบ";
+}
+
+function AdaptivePlanBanner({
+  proposal,
+  decision,
+  onOpen,
+}: {
+  proposal: AdaptivePlanProposal;
+  decision: PersistedAdaptivePlan | null;
+  onOpen: () => void;
+}) {
+  if (!proposal.actionable || decision?.status === "dismissed" || decision?.status === "reverted") return null;
+  const accepted = decision?.status === "accepted";
+  return (
+    <section
+      className={cn(
+        "mt-6 grid gap-5 border p-5 sm:grid-cols-[auto_minmax(0,1fr)_auto] sm:items-center sm:p-6",
+        accepted ? "border-moss bg-moss text-sheet" : "border-ink bg-coral text-ink",
+      )}
+      aria-live="polite"
+    >
+      <div className={cn("grid size-11 place-items-center border", accepted ? "border-sheet/25" : "border-ink/25")}>
+        {accepted
+          ? <ShieldCheck aria-hidden="true" className="size-5" />
+          : <TrendingUp aria-hidden="true" className="size-5" />}
+      </div>
+      <div className="min-w-0">
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="font-display text-xs font-semibold uppercase">Adaptive revision</p>
+          <span className="border border-current/25 px-2 py-0.5 text-xs tabular-nums">
+            Confidence {proposal.confidence}%
+          </span>
+        </div>
+        <h2 className="mt-1 font-display text-xl font-semibold text-balance">
+          {accepted ? `ปรับแผนแล้ว ${proposal.changes.length} session` : proposal.title}
+        </h2>
+        <p className="mt-1 text-sm leading-6 text-pretty opacity-75">{proposal.summary}</p>
+      </div>
+      <button
+        type="button"
+        onClick={onOpen}
+        className={cn(
+          "flex min-h-11 items-center justify-between gap-3 border px-4 text-sm font-semibold outline-none focus-visible:ring-2",
+          accepted
+            ? "border-sheet/30 hover:bg-sheet/10 focus-visible:ring-coral"
+            : "border-ink/30 hover:bg-sheet/30 focus-visible:ring-ink",
+        )}
+      >
+        {accepted ? "ดูและย้อนกลับ" : "ดูก่อน / หลัง"}
+        <ChevronRight aria-hidden="true" className="size-4" />
+      </button>
+    </section>
+  );
+}
+
 function TodayView({
   today,
   todaySession,
@@ -994,6 +1299,8 @@ function TodayView({
   coachRatings,
   onSaveCoachRating,
   morningReadiness,
+  adaptiveProposal,
+  adaptiveDecision,
   onNavigate,
 }: {
   today: IsoDate;
@@ -1013,6 +1320,8 @@ function TodayView({
   coachRatings: CoachRatingEvent[];
   onSaveCoachRating: (event: CoachRatingEvent | null, recommendationId: string) => Promise<void>;
   morningReadiness: DailyReadiness | null;
+  adaptiveProposal: AdaptivePlanProposal;
+  adaptiveDecision: PersistedAdaptivePlan | null;
   onNavigate: (view: View) => void;
 }) {
   const preferenceModel = useMemo(() => getCoachPreferenceModel(coachRatings), [coachRatings]);
@@ -1083,6 +1392,12 @@ function TodayView({
           )}
         </div>
       </section>
+
+      <AdaptivePlanBanner
+        proposal={adaptiveProposal}
+        decision={adaptiveDecision}
+        onOpen={() => onNavigate("plan")}
+      />
 
       <section className="mt-8 grid gap-8 xl:grid-cols-[minmax(0,1.35fr)_minmax(18rem,0.65fr)]">
         <div>
@@ -1165,7 +1480,16 @@ function TodayView({
               <p className="mt-2 text-xs text-sheet/40" aria-live="polite">{currentRating ? "บันทึกแล้ว · กดซ้ำเพื่อยกเลิกหรือเลือกใหม่" : "Feedback จะปรับเฉพาะ preference ไม่ข้าม Safety Rules"}</p>
             </div>
             <p className="mt-5 text-sm text-sheet/60">เก็บข้อมูลแล้ว {completedRuns}/{weeklyRunGoal} runs</p>
-            <div className="mt-3 h-1.5 bg-sheet/20"><div className="h-full bg-coral" style={{ width: `${weeklyRunGoal ? (completedRuns / weeklyRunGoal) * 100 : 0}%` }} /></div>
+            <div
+              className="mt-3 h-1.5 bg-sheet/20"
+              role="progressbar"
+              aria-label="ความคืบหน้าการวิ่งสัปดาห์นี้"
+              aria-valuemin={0}
+              aria-valuemax={weeklyRunGoal}
+              aria-valuenow={completedRuns}
+            >
+              <div className="h-full bg-coral" style={{ width: `${weeklyRunGoal ? (completedRuns / weeklyRunGoal) * 100 : 0}%` }} />
+            </div>
           </div>
         </aside>
       </section>
@@ -1204,11 +1528,21 @@ function SessionRow({ session, complete, isToday = false }: { session: Session; 
         <Icon aria-hidden="true" className="size-5" />
       </div>
       <div className="min-w-0">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <p className="line-clamp-2 text-sm font-semibold">{session.title}</p>
           {isToday && <span className="shrink-0 bg-coral px-2 py-0.5 text-xs font-medium text-ink">วันนี้</span>}
+          {session.adaptation && (
+            <span className="shrink-0 border border-moss px-2 py-0.5 text-xs font-medium text-moss">
+              ปรับแล้ว
+            </span>
+          )}
         </div>
         <p className="line-clamp-2 text-sm text-ink/50 sm:line-clamp-1">{session.detail}</p>
+        {session.adaptation && (
+          <p className="mt-1 line-clamp-1 text-xs text-ink/40">
+            เดิม {formatPrescription(session.adaptation.before)}
+          </p>
+        )}
       </div>
       <div className={cn("grid size-8 place-items-center rounded-full border", complete ? "border-moss bg-moss text-sheet" : "border-ink/20 text-transparent")} aria-label={complete ? "บันทึกผลการซ้อมแล้ว" : "ยังไม่มีผลการซ้อม"}>
         <Check aria-hidden="true" className="size-4" />
@@ -1436,6 +1770,215 @@ function MorningPlanDecision({ readiness }: { readiness: DailyReadiness }) {
   );
 }
 
+function AdaptivePlanReview({
+  proposal,
+  decision,
+  onDecision,
+}: {
+  proposal: AdaptivePlanProposal;
+  decision: PersistedAdaptivePlan | null;
+  onDecision: (status: AdaptivePlanStatus) => void | Promise<void>;
+}) {
+  const status = decision?.status ?? null;
+  const [pendingDecision, setPendingDecision] = useState<AdaptivePlanStatus | null>(null);
+  const [decisionError, setDecisionError] = useState("");
+
+  async function runDecision(nextStatus: AdaptivePlanStatus) {
+    if (pendingDecision) return;
+    setPendingDecision(nextStatus);
+    setDecisionError("");
+    try {
+      await onDecision(nextStatus);
+    } catch (error) {
+      setDecisionError(error instanceof Error ? error.message : "บันทึกการปรับแผนไม่สำเร็จ");
+    } finally {
+      setPendingDecision(null);
+    }
+  }
+
+  if (!proposal.actionable) {
+    return (
+      <section className="mt-4 border border-ink/20 bg-sheet" aria-labelledby="adaptive-review-heading">
+        <div className="grid gap-5 border-b border-ink/15 p-5 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center sm:p-6">
+          <div>
+            <p className="font-display text-xs font-semibold uppercase text-coral">Adaptive coach · monitoring</p>
+            <h4 id="adaptive-review-heading" className="mt-1 font-display text-xl font-semibold text-balance">
+              แผนยังเดิม เพราะหลักฐานยังไม่พอ
+            </h4>
+            <p className="mt-2 text-sm leading-6 text-pretty text-ink/60">{proposal.summary}</p>
+          </div>
+          <span className="w-fit border border-ink/20 px-3 py-2 text-xs tabular-nums">
+            Confidence {proposal.confidence}%
+          </span>
+        </div>
+        <div className="grid gap-px bg-ink/15 sm:grid-cols-3">
+          <div className="bg-sheet p-5">
+            <p className="font-display text-xs font-semibold uppercase text-ink/45">Workout insight</p>
+            <p className="mt-2 text-sm font-semibold tabular-nums">{proposal.sourceActivityIds.length} กิจกรรมพร้อมใช้</p>
+            <p className="mt-1 text-xs leading-5 text-pretty text-ink/50">วิเคราะห์โหลดและ effort แล้ว แต่ไม่แก้ session ที่ผ่านมา</p>
+          </div>
+          <div className="bg-sheet p-5">
+            <p className="font-display text-xs font-semibold uppercase text-ink/45">Mileage insight</p>
+            <p className="mt-2 text-sm font-semibold">รอแนวโน้ม Easy / Long</p>
+            <p className="mt-1 text-xs leading-5 text-pretty text-ink/50">
+              {proposal.missingInputs.find((item) => item.startsWith("Easy/Long")) ?? "ข้อมูล volume เพียงพอแล้ว"}
+            </p>
+          </div>
+          <div className="bg-sheet p-5">
+            <p className="font-display text-xs font-semibold uppercase text-ink/45">Pace insight</p>
+            <p className="mt-2 text-sm font-semibold">ยังไม่เปลี่ยน pace target</p>
+            <p className="mt-1 text-xs leading-5 text-pretty text-ink/50">
+              {proposal.missingInputs.find((item) => item.startsWith("Quality")) ?? "กำลังตรวจความสม่ำเสมอของงานเร็ว"}
+            </p>
+          </div>
+        </div>
+        {proposal.missingInputs.length > 0 && (
+          <div className="flex flex-wrap gap-2 border-t border-ink/15 p-5 text-xs text-ink/55 sm:px-6">
+            <span className="font-medium text-ink">ข้อมูลที่ยังขาด</span>
+            {proposal.missingInputs.map((input) => (
+              <span key={input} className="border border-ink/15 px-2 py-1">{input}</span>
+            ))}
+          </div>
+        )}
+      </section>
+    );
+  }
+
+  const accepted = status === "accepted";
+  const closed = status === "dismissed" || status === "reverted";
+  return (
+    <section
+      className={cn(
+        "mt-4 border",
+        accepted ? "border-moss bg-moss text-sheet" : closed ? "border-ink/20 bg-fog" : "border-ink bg-sheet",
+      )}
+      aria-labelledby="adaptive-review-heading"
+      aria-live="polite"
+    >
+      <div className="grid gap-5 border-b border-current/15 p-5 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start sm:p-6">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <p className={cn("font-display text-xs font-semibold uppercase", accepted ? "text-coral" : "text-coral")}>
+              Adaptive revision · {adaptiveDecisionLabel(status)}
+            </p>
+            {proposal.safetyLocked && (
+              <span className="inline-flex items-center gap-1 border border-current/25 px-2 py-0.5 text-xs">
+                <ShieldCheck aria-hidden="true" className="size-3.5" />
+                Safety gate
+              </span>
+            )}
+          </div>
+          <h4 id="adaptive-review-heading" className="mt-2 font-display text-2xl font-semibold text-balance">
+            {closed ? "คงแผนเดิมสำหรับข้อมูลชุดนี้" : proposal.title}
+          </h4>
+          <p className="mt-2 max-w-3xl text-sm leading-6 text-pretty opacity-70">{proposal.summary}</p>
+        </div>
+        <div className="grid grid-cols-2 gap-px border border-current/20 bg-current/20 text-center">
+          <div className={cn("px-4 py-3", accepted ? "bg-moss" : closed ? "bg-fog" : "bg-sheet")}>
+            <p className="font-display text-xl font-semibold tabular-nums">{proposal.changes.length}</p>
+            <p className="text-xs opacity-60">session</p>
+          </div>
+          <div className={cn("px-4 py-3", accepted ? "bg-moss" : closed ? "bg-fog" : "bg-sheet")}>
+            <p className="font-display text-xl font-semibold tabular-nums">{proposal.confidence}%</p>
+            <p className="text-xs opacity-60">confidence</p>
+          </div>
+        </div>
+      </div>
+
+      {!closed && (
+        <div className="divide-y divide-current/15">
+          {proposal.changes.map((change) => (
+            <article key={change.sessionId} className="grid gap-4 p-5 sm:grid-cols-[10rem_minmax(0,1fr)] sm:p-6">
+              <div>
+                <p className="text-xs tabular-nums opacity-55">
+                  {formatThaiWeekdayDate(change.plannedFor, { weekday: "short" })}
+                </p>
+                <h5 className="mt-1 font-display text-lg font-semibold">{change.title}</h5>
+              </div>
+              <div className="grid gap-px border border-current/20 bg-current/15 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] md:items-stretch">
+                <div className="bg-sheet p-4 text-ink">
+                  <p className="text-xs opacity-50">ก่อน</p>
+                  <p className="mt-1 text-sm font-medium tabular-nums">{formatPrescription(change.before)}</p>
+                </div>
+                <div className={cn("grid min-h-10 place-items-center px-3", accepted ? "bg-moss" : "bg-fog")}>
+                  <ChevronRight aria-hidden="true" className="size-4 md:rotate-0 rotate-90" />
+                </div>
+                <div className={cn("p-4", accepted ? "bg-moss" : "bg-coral/15")}>
+                  <p className="text-xs opacity-50">หลัง</p>
+                  <p className="mt-1 text-sm font-semibold tabular-nums">{formatPrescription(change.after)}</p>
+                </div>
+              </div>
+              <div className="sm:col-start-2">
+                {change.reasons.map((reason) => (
+                  <p key={`${change.sessionId}:${reason.code}`} className="text-xs leading-5 text-pretty opacity-60">
+                    เพราะ {reason.message}
+                  </p>
+                ))}
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+
+      <div className="border-t border-current/15 p-5 sm:px-6">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-xs leading-5 text-pretty opacity-60">
+            ใช้กิจกรรม {proposal.sourceActivityIds.length} รายการ · ไม่แตะ session ที่จบแล้วหรือถูกล็อก
+          </p>
+          <div className="flex flex-col gap-2 sm:flex-row" aria-busy={pendingDecision !== null}>
+            {accepted ? (
+              <button
+                type="button"
+                onClick={() => void runDecision("reverted")}
+                disabled={pendingDecision !== null}
+                className="inline-flex min-h-11 items-center justify-center gap-2 border border-sheet/30 px-4 text-sm font-semibold outline-none hover:bg-sheet/10 focus-visible:ring-2 focus-visible:ring-coral"
+              >
+                <RotateCcw aria-hidden="true" className="size-4" />
+                {pendingDecision === "reverted" ? "กำลังย้อนกลับ…" : "ย้อนกลับแผนเดิม"}
+              </button>
+            ) : closed ? (
+              <button
+                type="button"
+                onClick={() => void runDecision("proposed")}
+                disabled={pendingDecision !== null}
+                className="inline-flex min-h-11 items-center justify-center gap-2 border border-ink/25 bg-sheet px-4 text-sm font-semibold text-ink outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <RotateCcw aria-hidden="true" className="size-4" />
+                {pendingDecision === "proposed" ? "กำลังเปิดข้อเสนอ…" : "พิจารณาข้อเสนอนี้อีกครั้ง"}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void runDecision("dismissed")}
+                  disabled={pendingDecision !== null}
+                  className="min-h-11 border border-ink/25 px-4 text-sm font-semibold outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {pendingDecision === "dismissed" ? "กำลังบันทึก…" : "คงแผนเดิม"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void runDecision("accepted")}
+                  disabled={pendingDecision !== null}
+                  className="inline-flex min-h-11 items-center justify-center gap-2 bg-ink px-4 text-sm font-semibold text-sheet outline-none hover:bg-moss focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <Check aria-hidden="true" className="size-4" />
+                  {pendingDecision === "accepted" ? "กำลังใช้แผน…" : "ใช้แผนที่ปรับ"}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+        {decisionError && (
+          <p className="mt-3 border-l-4 border-coral bg-coral/10 px-3 py-2 text-sm text-current" role="alert">
+            {decisionError}
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
 function PlanView({
   today,
   sessions,
@@ -1447,6 +1990,11 @@ function PlanView({
   activityActualsBySession,
   onSaveCheckIn,
   morningReadiness,
+  adaptiveProposal,
+  adaptiveDecision,
+  lockedSessionIds,
+  onAdaptiveDecision,
+  onToggleSessionLock,
 }: {
   today: IsoDate;
   sessions: Session[];
@@ -1458,6 +2006,11 @@ function PlanView({
   activityActualsBySession: ReadonlyMap<string, ActivityActuals>;
   onSaveCheckIn: (sessionId: string, value: CheckIn) => Promise<void>;
   morningReadiness: DailyReadiness | null;
+  adaptiveProposal: AdaptivePlanProposal;
+  adaptiveDecision: PersistedAdaptivePlan | null;
+  lockedSessionIds: ReadonlySet<string>;
+  onAdaptiveDecision: (status: AdaptivePlanStatus) => void | Promise<void>;
+  onToggleSessionLock: (sessionId: string, locked: boolean) => void;
 }) {
   const calendarNow = bangkokNoon(today);
   const phases = getTrainingPhases(calendarNow);
@@ -1518,13 +2071,50 @@ function PlanView({
             <div><p className="font-display text-xs font-semibold uppercase tabular-nums text-ink/45">{weekLabel}</p><h3 className="mt-1 font-display text-2xl font-semibold">สัปดาห์นี้</h3></div>
             <p className="text-sm tabular-nums text-ink/55">วิ่ง {plannedRunCount} ครั้ง · {plannedHyroxCount ? `HYROX ${plannedHyroxCount} ครั้ง` : "พัก HYROX"}</p>
           </div>
+          <AdaptivePlanReview
+            proposal={adaptiveProposal}
+            decision={adaptiveDecision}
+            onDecision={onAdaptiveDecision}
+          />
           {morningReadiness && <MorningPlanDecision readiness={morningReadiness} />}
           <WeekendPlanner sessions={sessions} hyroxDay={hyroxDay} onChange={setHyroxDay} checkIns={checkIns} completedSessionIds={completedSessionIds} />
           <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20">
             {sessions.map((session) => (
-              <div key={session.id} className="flex items-center gap-3">
-                <div className="min-w-0 flex-1"><SessionRow session={session} complete={completedSessionIds.has(session.id)} isToday={session.plannedFor === today} /></div>
-                {session.kind !== "rest" && (
+              <div key={session.id} className="flex flex-wrap items-center justify-end gap-2 py-1 sm:flex-nowrap sm:gap-3 sm:py-0">
+                <div className="min-w-0 basis-full sm:basis-auto sm:flex-1"><SessionRow session={session} complete={completedSessionIds.has(session.id)} isToday={session.plannedFor === today} /></div>
+                {session.kind !== "rest"
+                  && session.kind !== "hyrox"
+                  && session.kind !== "race"
+                  && session.plannedFor >= today
+                  && !completedSessionIds.has(session.id)
+                  && !session.adaptation && (
+                    <button
+                      type="button"
+                      aria-pressed={lockedSessionIds.has(session.id)}
+                      aria-label={`${lockedSessionIds.has(session.id) ? "ปลดล็อก" : "ล็อก"} ${session.title}`}
+                      onClick={() => onToggleSessionLock(session.id, !lockedSessionIds.has(session.id))}
+                      className={cn(
+                        "grid size-11 shrink-0 place-items-center border outline-none focus-visible:ring-2 focus-visible:ring-coral",
+                        lockedSessionIds.has(session.id)
+                          ? "border-ink bg-ink text-sheet hover:bg-moss"
+                          : "border-ink/20 bg-sheet text-ink/55 hover:bg-fog hover:text-ink",
+                      )}
+                    >
+                      {lockedSessionIds.has(session.id)
+                        ? <LockKeyhole aria-hidden="true" className="size-4" />
+                        : <UnlockKeyhole aria-hidden="true" className="size-4" />}
+                    </button>
+                  )}
+                {(session.kind === "hyrox" || session.kind === "race") && session.plannedFor >= today && (
+                  <div
+                    className="grid size-11 shrink-0 place-items-center border border-ink/20 bg-fog text-ink/45"
+                    aria-label={`${session.title} ล็อกโดยโครงสร้างแผน`}
+                    title="ล็อกโดยโครงสร้างแผน"
+                  >
+                    <LockKeyhole aria-hidden="true" className="size-4" />
+                  </div>
+                )}
+                {session.kind !== "rest" && session.plannedFor <= today && (
                   <CheckInDialog session={session} existing={checkIns[session.id]} objectiveActuals={activityActualsBySession.get(session.id)} onSave={(value) => onSaveCheckIn(session.id, value)}>
                     <button type="button" className="grid size-11 shrink-0 place-items-center border border-ink/20 bg-sheet outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral" aria-label={`เช็กอิน ${session.title}`}>
                       <Plus aria-hidden="true" className="size-5" />
@@ -1540,7 +2130,7 @@ function PlanView({
   );
 }
 
-function ProfileView({ today, metrics, onSaveThreshold, onSaveBenchmark, targets }: { today: IsoDate; metrics: AthleteMetrics; onSaveThreshold: (metrics: AthleteMetrics) => Promise<void>; onSaveBenchmark: (metrics: AthleteMetrics) => Promise<void>; targets: TrainingTargets }) {
+function ProfileView({ today, metrics, onSaveThreshold, onSaveBenchmark, targets, onSignOut }: { today: IsoDate; metrics: AthleteMetrics; onSaveThreshold: (metrics: AthleteMetrics) => Promise<void>; onSaveBenchmark: (metrics: AthleteMetrics) => Promise<void>; targets: TrainingTargets; onSignOut?: () => void }) {
   const measuredDate = isIsoDate(metrics.measuredAt) ? metrics.measuredAt : null;
   const daysOld = measuredDate ? Math.max(0, differenceInIsoDateDays(measuredDate, today)) : 0;
   const freshnessLabel = daysOld <= 42 ? "ยังใช้เป็น baseline ได้" : "ควรทบทวนหรือทดสอบใหม่";
@@ -1555,6 +2145,22 @@ function ProfileView({ today, metrics, onSaveThreshold, onSaveBenchmark, targets
   return (
     <div className="px-5 py-6 sm:px-8 lg:px-10 lg:py-8">
       <div className="max-w-5xl">
+        {onSignOut && (
+          <div className="mb-5 flex items-center justify-between gap-4 border-b border-ink/20 pb-5 sm:hidden">
+            <div>
+              <p className="font-display text-xs font-semibold uppercase text-ink/45">บัญชีผู้ใช้</p>
+              <p className="mt-1 text-sm font-medium">ข้อมูลซิงก์กับ Supabase</p>
+            </div>
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="inline-flex min-h-11 items-center gap-2 border border-ink/25 bg-sheet px-4 text-sm font-semibold outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral"
+            >
+              <LogOut aria-hidden="true" className="size-4" />
+              ออกจากระบบ
+            </button>
+          </div>
+        )}
         <section className="grid grid-cols-2 gap-px border border-ink bg-ink lg:grid-cols-4">
           {facts.map(([label, value]) => <div key={label} className="min-w-0 bg-sheet p-4 sm:p-5"><p className="text-xs text-ink/45">{label}</p><p className="mt-2 break-words font-display text-base font-semibold tabular-nums sm:text-lg">{value}</p></div>)}
         </section>

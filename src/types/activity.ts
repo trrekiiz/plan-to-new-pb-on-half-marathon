@@ -179,6 +179,10 @@ export type ActivityRecord = {
     confidence: number;
   } | null;
   linkedSessionId?: string | null;
+  linkSource?: "auto" | "manual" | null;
+  matchReason?: string | null;
+  matchedAt?: string | null;
+  autoMatchDismissedAt?: string | null;
   suggestedSessionId?: string | null;
   matchConfidence?: number | null;
   duplicateOfFileId?: string | null;
