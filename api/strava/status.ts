@@ -45,6 +45,9 @@ async function handleStatus(request: Request) {
         scope: stringArray(row.granted_scopes),
         connectedAt: row.connected_at ? String(row.connected_at) : null,
         lastSyncedAt: row.last_synced_at ? String(row.last_synced_at) : null,
+        historyBackfilledAt: row.history_backfilled_at
+          ? String(row.history_backfilled_at)
+          : null,
         automaticSync: row.automatic_sync !== false,
       },
     });

@@ -620,7 +620,7 @@ function FeedbackPanel({ feedback }: { feedback: ActivityFeedback | null | undef
       <section aria-labelledby="feedback-heading" className="border border-ink/20 bg-sheet p-5 sm:p-6">
         <h3 id="feedback-heading" className="font-display text-xl font-semibold text-balance">Training feedback</h3>
         <p className="mt-3 text-sm leading-6 text-pretty text-ink/60">
-          อ่าน metrics สำเร็จแล้ว แต่ยังไม่มีข้อสรุปจากกฎการฝึก กดวิเคราะห์อีกครั้งเมื่อ training engine พร้อม
+          อ่าน metrics สำเร็จแล้ว แต่ยังไม่มีข้อสรุปจากกฎการฝึก กด Sync หรือวิเคราะห์อีกครั้งเมื่อมีข้อมูลเพิ่ม
         </p>
       </section>
     );
@@ -676,11 +676,11 @@ function PlanImpactPanel({
       <section aria-labelledby="plan-impact-heading" className="border border-ink/20 bg-sheet p-5 sm:p-6">
         <p className="font-display text-xs font-semibold uppercase text-ink/45">Plan impact</p>
         <h3 id="plan-impact-heading" className="mt-1 font-display text-xl font-semibold text-balance">
-          วิเคราะห์ไฟล์แล้ว แต่ยังไม่ใช้เปลี่ยนสัปดาห์นี้
+          วิเคราะห์กิจกรรมแล้ว แต่ยังไม่ใช้เปลี่ยนสัปดาห์นี้
         </h3>
         <p className="mt-2 text-sm leading-6 text-pretty text-ink/60">
-          ไฟล์นี้ยังอยู่ในคลังประวัติและเปิดดูผลวิเคราะห์ได้ แต่กิจกรรมอาจอยู่นอกช่วงข้อมูลสด ใช้ Threshold รุ่นเก่า
-          หรือยังต้องจับคู่ session ให้ถูกก่อน ระบบจึงไม่อ้างว่าไฟล์นี้เปลี่ยนตาราง
+          กิจกรรมนี้ยังอยู่ในคลังประวัติและเปิดดูผลวิเคราะห์ได้ แต่อาจอยู่นอกช่วงข้อมูลสด ใช้ Threshold รุ่นเก่า
+          หรือยังต้องจับคู่ session ให้ถูกก่อน ระบบจึงไม่อ้างว่ารายการนี้เปลี่ยนตาราง
         </p>
       </section>
     );
@@ -697,7 +697,7 @@ function PlanImpactPanel({
               : "กิจกรรมนี้เข้าโมเดลแล้ว และแผนยังเดิม"}
           </h3>
           <p className="mt-2 text-sm leading-6 text-pretty text-sheet/75">
-            ไฟล์นี้อยู่ในชุดข้อมูลที่ระบบตรวจร่วมกับ Morning Readiness และ post-run check-in
+            กิจกรรมนี้อยู่ในชุดข้อมูลที่ระบบตรวจร่วมกับ Morning Readiness และ post-run check-in
             ข้อเสนอด้านล่างอาจเกิดจากสัญญาณเดียวหรือหลายรายการร่วมกัน และจะไม่ถูกใช้เงียบ ๆ
           </p>
         </div>

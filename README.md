@@ -51,7 +51,7 @@ STRAVA_WEBHOOK_SUBSCRIPTION_ID=YOUR_STRAVA_WEBHOOK_SUBSCRIPTION_ID
 
 1. สร้าง Supabase project
 2. เปิด SQL Editor และรัน migration ตามลำดับ หรือใช้ Supabase CLI แล้วสั่ง `supabase db push`
-   - รันไฟล์ทั้งหมดใน `supabase/migrations` ตามลำดับเลขท้ายชื่อไฟล์ ตั้งแต่ `001` ถึง `008`
+   - รันไฟล์ทั้งหมดใน `supabase/migrations` ตามลำดับเลขท้ายชื่อไฟล์ ตั้งแต่ `001` ถึง `010`
 3. ตรวจว่ามี private bucket ชื่อ `activity-files` และ `readiness-screenshots`
 4. ใน Authentication > URL Configuration เพิ่ม:
    - Site URL: production URL บน Vercel
@@ -87,9 +87,9 @@ Migration จะสร้าง:
    ```
 
 5. นำ subscription ID ที่คำสั่งแสดงไปตั้งเป็น `STRAVA_WEBHOOK_SUBSCRIPTION_ID` แล้ว deploy อีกครั้ง
-6. เข้าหน้า Profile > Connections แล้วกด **Connect with Strava** จากนั้นระบบจะนำเข้าประวัติ 90 วันแรก และรับกิจกรรมใหม่ผ่าน webhook
+6. เข้าหน้า Profile > Connections แล้วกด **Connect with Strava** จากนั้นระบบจะนำเข้าประวัติ 90 วันแบบแบ่ง batch และรับกิจกรรมใหม่ผ่าน webhook + Supabase Realtime
 
-ระบบขอ scope `read,activity:read_all` เพื่ออ่านทั้งกิจกรรม public และ private โดย token ไม่ถูกส่งเข้า browser เมื่อมีทั้งไฟล์ FIT ที่อัปโหลดเองและกิจกรรม Strava รายการเดียวกัน ระบบจะเลือกข้อมูล FIT เป็นรายการหลักและไม่รวมระยะ/ภาระซ้ำ
+ระบบขอ scope `read,activity:read_all` เพื่ออ่านทั้งกิจกรรม public และ private โดย token ไม่ถูกส่งเข้า browser เมื่อมีทั้งไฟล์ FIT ที่อัปโหลดเองและกิจกรรม Strava รายการเดียวกัน ระบบจะเลือกข้อมูล FIT เป็นรายการหลักและไม่รวมระยะ/ภาระซ้ำ เมื่อ Threshold เปลี่ยน ระบบจะวิเคราะห์ snapshot ของกิจกรรม Strava เดิมใหม่ทั้งช่วงโดยไม่เรียกข้อมูล activity ซ้ำจาก Strava
 
 Garmin Connect ยังไม่มี direct consumer API สำหรับเชื่อมด้วย key ส่วนตัวแบบทันที จึงใช้เส้นทาง Garmin Connect → Strava → แอปสำหรับ activity ก่อน ส่วน Training Readiness, HRV Status, Sleep และ Body Battery ยังนำเข้าผ่านภาพหรือแบบฟอร์ม Morning Readiness แยกต่างหาก
 

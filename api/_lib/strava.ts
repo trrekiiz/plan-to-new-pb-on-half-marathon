@@ -37,7 +37,11 @@ const MAX_SOURCE_STREAM_SAMPLES = 1_200;
 export const STRAVA_TOKEN_KEY_VERSION = TOKEN_CIPHER_VERSION;
 export const STRAVA_SYNC_LOOKBACK_SECONDS = 90 * 24 * 60 * 60;
 export const STRAVA_SYNC_OVERLAP_SECONDS = 3 * 24 * 60 * 60;
-export const STRAVA_SYNC_MAX_ACTIVITIES = 20;
+// A detailed import normally costs one activity request plus one streams
+// request. Ten activities therefore keep a single server invocation to a
+// conservative ~22 read requests, including the list and continuation probe.
+export const STRAVA_SYNC_MAX_ACTIVITIES = 10;
+export const STRAVA_SYNC_MAX_BATCHES = 500;
 
 export const STRAVA_RESPONSE_HEADERS = {
   "Cache-Control": "no-store",
@@ -77,6 +81,7 @@ export type StravaConnectionRow = {
   automatic_sync?: boolean | null;
   connected_at?: string | null;
   last_synced_at?: string | null;
+  history_backfilled_at?: string | null;
   revoked_at?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
@@ -146,6 +151,49 @@ export type StravaSyncResult = {
   deleted: number;
   skipped: number;
   failed: number;
+};
+
+export type StravaSyncMode = "sync" | "reanalyze";
+
+export type StravaSyncCursor =
+  | {
+    version: 1;
+    mode: "sync";
+    after: number;
+    before: number;
+    page: number;
+    batchSize: number;
+    processed: number;
+    failed: number;
+    historyBackfill: boolean;
+  }
+  | {
+    version: 1;
+    mode: "reanalyze";
+    offset: number;
+    batchSize: number;
+    processed: number;
+    failed: number;
+  };
+
+export type StravaSyncProgress = {
+  mode: StravaSyncMode;
+  batchSize: number;
+  processed: number;
+  processedTotal: number;
+  failedTotal: number;
+  total: number | null;
+  hasMore: boolean;
+  nextCursor: StravaSyncCursor | null;
+};
+
+export type StoredStravaActivity = {
+  id: string;
+  user_id: string;
+  strava_activity_id: number | string;
+  strava_athlete_id: number | string;
+  source_payload: unknown;
+  summary?: unknown;
 };
 
 export class StravaHttpError extends Error {
@@ -625,31 +673,72 @@ export async function stravaApiJson<T>(
   return payload as T;
 }
 
-export async function listRecentStravaActivities(
+export async function listStravaActivityBatch(
   accessToken: string,
-  afterEpochSeconds: number,
-  maximum = STRAVA_SYNC_MAX_ACTIVITIES,
+  options: {
+    after: number;
+    before: number;
+    page: number;
+    batchSize: number;
+  },
 ) {
-  const limit = Math.max(1, Math.min(STRAVA_SYNC_MAX_ACTIVITIES, Math.trunc(maximum)));
-  const activities: StravaSummaryActivity[] = [];
-  let page = 1;
-  while (activities.length < limit) {
-    const pageSize = Math.min(30, limit - activities.length);
-    const payload = await stravaApiJson<unknown>("/athlete/activities", accessToken, {
-      after: Math.max(0, Math.trunc(afterEpochSeconds)),
-      before: Math.floor(Date.now() / 1000) + 1,
-      page,
-      per_page: pageSize,
+  const batchSize = Math.max(
+    1,
+    Math.min(STRAVA_SYNC_MAX_ACTIVITIES, Math.trunc(options.batchSize)),
+  );
+  const after = Math.max(0, Math.trunc(options.after));
+  const before = Math.max(after + 1, Math.trunc(options.before));
+  const page = Math.max(
+    1,
+    Math.min(STRAVA_SYNC_MAX_BATCHES, Math.trunc(options.page)),
+  );
+  const query = {
+    after,
+    before,
+    per_page: batchSize,
+  };
+  const payload = await stravaApiJson<unknown>("/athlete/activities", accessToken, {
+    ...query,
+    page,
+  });
+  if (!Array.isArray(payload)) {
+    throw new StravaHttpError(502, "Strava returned an invalid activity list.", "STRAVA_ACTIVITY_LIST_INVALID");
+  }
+  const activities = payload
+    .map(parseSummaryActivity)
+    .filter((item): item is StravaSummaryActivity => item !== null);
+  if (activities.length !== payload.length) {
+    throw new StravaHttpError(502, "Strava returned an invalid activity list.", "STRAVA_ACTIVITY_LIST_INVALID");
+  }
+
+  // A full page is ambiguous: it may be exactly the last page. Probe the next
+  // page so `hasMore` never claims completion early or asks the client to make
+  // a known-empty continuation request.
+  let hasMore = false;
+  if (payload.length === batchSize) {
+    if (page >= STRAVA_SYNC_MAX_BATCHES) {
+      throw new StravaHttpError(
+        409,
+        "The Strava sync window exceeds the bounded history limit.",
+        "STRAVA_SYNC_WINDOW_TOO_LARGE",
+      );
+    }
+    const nextPayload = await stravaApiJson<unknown>("/athlete/activities", accessToken, {
+      ...query,
+      page: page + 1,
     });
-    if (!Array.isArray(payload)) {
+    if (!Array.isArray(nextPayload)) {
       throw new StravaHttpError(502, "Strava returned an invalid activity list.", "STRAVA_ACTIVITY_LIST_INVALID");
     }
-    const parsed = payload.map(parseSummaryActivity).filter((item): item is StravaSummaryActivity => item !== null);
-    activities.push(...parsed);
-    if (payload.length < pageSize) break;
-    page += 1;
+    hasMore = nextPayload.length > 0;
   }
-  return activities.slice(0, limit);
+
+  return {
+    activities,
+    hasMore,
+    page,
+    batchSize,
+  };
 }
 
 export async function fetchStravaActivityBundle(accessToken: string, activityId: number) {
@@ -773,9 +862,54 @@ export async function upsertStravaActivity(
   return data;
 }
 
-export function defaultStravaSyncAfter(lastSyncedAt: string | null | undefined, nowSeconds = Date.now() / 1000) {
+export function shouldSkipExistingStravaBackfillActivity(
+  historyBackfill: boolean,
+  existingActivityIds: ReadonlySet<string>,
+  activityId: number | string,
+) {
+  return historyBackfill && existingActivityIds.has(String(activityId));
+}
+
+export function reanalyzeStoredStravaActivity(
+  stored: StoredStravaActivity,
+  thresholds: ActivityThresholds,
+) {
+  const activityId = safePositiveInteger(stored.strava_activity_id, "Strava activity id");
+  const payload = objectValue(stored.source_payload);
+  const activity = parseDetailedActivity(payload.activity, activityId);
+  const streams = parseStreams(payload.streams);
+  const laps = Array.isArray(activity.laps)
+    ? activity.laps.filter(
+        (lap): lap is StravaLap =>
+          Boolean(lap) && typeof lap === "object" && !Array.isArray(lap),
+      )
+    : [];
+  const summary = summarizeStravaActivity(activity, streams, laps, thresholds);
+  const previousSummary = objectValue(stored.summary);
+  const previousSourceHash = stringValue(previousSummary.sourceSha256);
+  if (previousSourceHash && /^[0-9a-f]{64}$/.test(previousSourceHash)) {
+    // Reanalysis uses the compact source snapshot. Preserve the hash of the
+    // original full Strava payload so a threshold-only change is not mistaken
+    // for a new source activity.
+    summary.sourceSha256 = previousSourceHash;
+  }
+  const streamError = cleanText(payload.streamError, 500);
+  if (streamError) {
+    summary.warnings = [
+      ...summary.warnings,
+      `Strava stream request failed: ${streamError}`,
+    ].slice(0, 10);
+  }
+  return summary;
+}
+
+export function defaultStravaSyncAfter(
+  lastSyncedAt: string | null | undefined,
+  nowSeconds = Date.now() / 1000,
+  historyBackfilledAt?: string | null,
+) {
   const firstSync = Math.floor(nowSeconds - STRAVA_SYNC_LOOKBACK_SECONDS);
-  if (!lastSyncedAt) return firstSync;
+  if (!historyBackfilledAt || !lastSyncedAt) return firstSync;
   const parsed = Date.parse(lastSyncedAt) / 1000;
   return Number.isFinite(parsed)
     ? Math.max(firstSync, Math.floor(parsed - STRAVA_SYNC_OVERLAP_SECONDS))
@@ -784,13 +918,98 @@ export function defaultStravaSyncAfter(lastSyncedAt: string | null | undefined, 
 
 export function parseSyncRequest(value: unknown) {
   const row = objectValue(value);
+  const requestedMode = row.mode;
+  if (
+    requestedMode !== undefined
+    && requestedMode !== "sync"
+    && requestedMode !== "reanalyze"
+  ) {
+    throw new StravaHttpError(400, "Strava sync mode is invalid.", "REQUEST_INVALID");
+  }
+  const mode: StravaSyncMode = requestedMode === "reanalyze" ? "reanalyze" : "sync";
   const requestedAfter = integerValue(row.after);
   const requestedMaximum = integerValue(row.maxActivities);
+  const requestedBatchSize = requestedMaximum === null
+    ? STRAVA_SYNC_MAX_ACTIVITIES
+    : Math.max(1, Math.min(STRAVA_SYNC_MAX_ACTIVITIES, requestedMaximum));
+  const cursor = parseSyncCursor(row.cursor, mode);
   return {
+    mode,
     after: requestedAfter !== null && requestedAfter >= 0 ? requestedAfter : null,
-    maxActivities: requestedMaximum === null
-      ? STRAVA_SYNC_MAX_ACTIVITIES
-      : Math.max(1, Math.min(STRAVA_SYNC_MAX_ACTIVITIES, requestedMaximum)),
+    maxActivities: cursor?.batchSize ?? requestedBatchSize,
+    cursor,
+  };
+}
+
+function parseSyncCursor(value: unknown, expectedMode: StravaSyncMode): StravaSyncCursor | null {
+  if (value === null || value === undefined) return null;
+  const row = objectValue(value);
+  if (row.version !== 1 || row.mode !== expectedMode) {
+    throw new StravaHttpError(400, "Strava sync cursor is invalid.", "REQUEST_INVALID");
+  }
+  const batchSize = integerValue(row.batchSize);
+  const processed = integerValue(row.processed);
+  const failed = integerValue(row.failed);
+  if (
+    batchSize === null
+    || batchSize < 1
+    || batchSize > STRAVA_SYNC_MAX_ACTIVITIES
+    || processed === null
+    || processed < 0
+    || failed === null
+    || failed < 0
+    || failed > processed
+  ) {
+    throw new StravaHttpError(400, "Strava sync cursor is invalid.", "REQUEST_INVALID");
+  }
+  if (expectedMode === "sync") {
+    const after = integerValue(row.after);
+    const before = integerValue(row.before);
+    const page = integerValue(row.page);
+    const historyBackfill = row.historyBackfill;
+    if (
+      after === null
+      || after < 0
+      || before === null
+      || before <= after
+      || page === null
+      || page < 1
+      || page > STRAVA_SYNC_MAX_BATCHES
+      || processed !== (page - 1) * batchSize
+      || processed > STRAVA_SYNC_MAX_BATCHES * batchSize
+      || typeof historyBackfill !== "boolean"
+    ) {
+      throw new StravaHttpError(400, "Strava sync cursor is invalid.", "REQUEST_INVALID");
+    }
+    return {
+      version: 1,
+      mode: "sync",
+      after,
+      before,
+      page,
+      batchSize,
+      processed,
+      failed,
+      historyBackfill,
+    };
+  }
+
+  const offset = integerValue(row.offset);
+  if (
+    offset === null
+    || offset < 0
+    || offset !== processed
+    || offset > STRAVA_SYNC_MAX_BATCHES * batchSize
+  ) {
+    throw new StravaHttpError(400, "Strava sync cursor is invalid.", "REQUEST_INVALID");
+  }
+  return {
+    version: 1,
+    mode: "reanalyze",
+    offset,
+    batchSize,
+    processed,
+    failed,
   };
 }
 

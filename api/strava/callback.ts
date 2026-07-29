@@ -132,6 +132,7 @@ async function handleCallback(request: Request) {
         automatic_sync: true,
         connected_at: connectedAt,
         last_synced_at: null,
+        history_backfilled_at: null,
         revoked_at: null,
       }, { onConflict: "user_id" });
     if (error) throw error;

@@ -39,6 +39,13 @@ import { getReadinessSuggestion, MorningReadinessView } from "./components/Morni
 import { useTrainingCloud } from "./hooks/useTrainingCloud";
 import { getActivityFeedback } from "./lib/activity-feedback";
 import {
+  appViewFromHref,
+  hrefForAppView,
+  hrefWithoutStravaCallback,
+  stravaCallbackFromHref,
+  type AppView,
+} from "./lib/app-route";
+import {
   applyAdaptivePlan,
   activityUsesCurrentThresholds,
   buildAdaptivePlanProposal,
@@ -67,7 +74,11 @@ import { buildWeekSessions, getTodaySession, type SessionPrescription } from "./
 import { cn } from "./lib/utils";
 import { emptyReadinessDraft, type DailyReadiness } from "./types/readiness";
 import type { ActivityPlannedSession, ActivityRecord } from "./types/activity";
-import type { StravaConnection, StravaOperation } from "./types/integrations";
+import type {
+  StravaConnection,
+  StravaOperation,
+  StravaSyncResult,
+} from "./types/integrations";
 import type {
   AthleteMetrics,
   CheckIn,
@@ -77,7 +88,7 @@ import type {
   WorkoutKind,
 } from "./types/training";
 
-type View = "today" | "readiness" | "plan" | "upload" | "profile";
+type View = AppView;
 type Session = AdaptiveSession;
 type SessionKind = Session["kind"];
 
@@ -101,6 +112,16 @@ type TrainingTargets = {
     threshold: number;
     interval: number;
   };
+};
+
+type StravaAnalysisStats = {
+  analyzed: number;
+  runs: number;
+  workouts: number;
+  withHeartRate: number;
+  withPower: number;
+  runDistanceKm: number;
+  latestActivityDate: IsoDate | null;
 };
 
 const defaultMetrics: AthleteMetrics = {
@@ -390,9 +411,15 @@ function attachActivityInsights(
       ? []
       : sessions.filter((session) => isSessionCompatibleWithActivity(session, activity));
     const suggestion = candidates.length === 1 ? candidates[0] : null;
-    const matchConfidence = suggestion ? getActivityMatchConfidence(suggestion, activity) : null;
+    const matchConfidence = activity.linkedSessionId
+      ? activity.matchConfidence
+      : suggestion
+        ? getActivityMatchConfidence(suggestion, activity)
+        : null;
     const effectiveSessionId = activity.linkedSessionId
-      ?? (matchConfidence !== null && matchConfidence >= 95 ? suggestion?.id ?? null : null);
+      ?? (typeof matchConfidence === "number" && matchConfidence >= 95
+        ? suggestion?.id ?? null
+        : null);
     const matchedSession = sessions.find((session) => session.id === effectiveSessionId);
     const feedbackKind = matchedSession?.adaptation?.decision === "deintensify"
       ? "easy"
@@ -683,8 +710,9 @@ function getLocalCoachFeedback(
 }
 
 function App() {
-  const [view, setView] = useState<View>("today");
+  const [view, setView] = useState<View>(() => appViewFromHref(window.location.href));
   const autoLinkAttemptedRef = useRef(new Set<string>());
+  const stravaCallbackHandledRef = useRef(false);
   const today = useBangkokToday();
   const currentWeekStart = startOfIsoWeek(today);
   const calendarNow = useMemo(() => bangkokNoon(today), [today]);
@@ -782,6 +810,39 @@ function App() {
     () => attachActivityInsights(uploads as ActivityRecord[], activityMatchingSessions, metrics),
     [activityMatchingSessions, metrics, uploads],
   );
+  const stravaAnalysisStats = useMemo<StravaAnalysisStats>(() => {
+    const analyzed = activities.filter(
+      (activity) =>
+        activity.source === "strava"
+        && activity.status === "ready"
+        && Boolean(activity.summary)
+        && !isDuplicateActivity(activity),
+    );
+    const runs = analyzed.filter((activity) =>
+      activity.summary?.sport.toLowerCase().includes("run"));
+    const latestActivityDate = analyzed
+      .map((activity) => activity.summary?.activityDate ?? "")
+      .filter(isIsoDate)
+      .sort()
+      .at(-1) ?? null;
+
+    return {
+      analyzed: analyzed.length,
+      runs: runs.length,
+      workouts: analyzed.length - runs.length,
+      withHeartRate: analyzed.filter(
+        (activity) => (activity.summary?.analysis.recordedHeartRateSeconds ?? 0) > 0,
+      ).length,
+      withPower: analyzed.filter(
+        (activity) => (activity.summary?.analysis.recordedPowerSeconds ?? 0) > 0,
+      ).length,
+      runDistanceKm: runs.reduce(
+        (sum, activity) => sum + (activity.summary?.distanceMeters ?? 0),
+        0,
+      ) / 1_000,
+      latestActivityDate,
+    };
+  }, [activities]);
   const decisionActivities = useMemo(
     () => activities.filter(
       (activity) =>
@@ -826,26 +887,49 @@ function App() {
   const phaseWeekLabel = getPhaseWeekLabel(today, currentPhase);
 
   useEffect(() => {
-    const url = new URL(window.location.href);
-    const requestedView = url.searchParams.get("view");
-    if (requestedView && navItems.some((item) => item.id === requestedView)) {
-      setView(requestedView as View);
+    const stravaResult = stravaCallbackFromHref(window.location.href);
+    if (
+      !stravaResult
+      || stravaCallbackHandledRef.current
+      || !cloud.authReady
+      || !cloud.dataReady
+      || !cloud.stravaStatusReady
+      || !cloud.session
+    ) {
+      return;
     }
 
-    const stravaResult = url.searchParams.get("strava");
-    if (!stravaResult) return;
+    stravaCallbackHandledRef.current = true;
+    window.history.replaceState(
+      {},
+      "",
+      hrefWithoutStravaCallback(window.location.href),
+    );
+
     if (stravaResult === "connected") {
       toast.success("เชื่อม Strava แล้ว กำลังนำเข้ากิจกรรมล่าสุด");
-      void cloud.syncStrava().catch(reportSaveError);
+      void cloud.syncStrava()
+        .then((result: StravaSyncResult) => {
+          const analyzed = result.imported + result.updated;
+          toast.success(
+            analyzed > 0
+              ? `นำเข้าและวิเคราะห์กิจกรรมแล้ว ${analyzed} รายการ`
+              : "ข้อมูล Strava เป็นเวอร์ชันล่าสุดแล้ว",
+          );
+        })
+        .catch(reportSaveError);
     } else if (stravaResult === "denied") {
       toast.error("ยังไม่ได้อนุญาตให้แอปอ่านกิจกรรมจาก Strava");
     } else {
       toast.error("เชื่อม Strava ไม่สำเร็จ กรุณาลองใหม่");
     }
-    url.searchParams.delete("strava");
-    url.searchParams.delete("strava_error");
-    window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
-  }, [cloud.syncStrava]);
+  }, [
+    cloud.authReady,
+    cloud.dataReady,
+    cloud.session,
+    cloud.stravaStatusReady,
+    cloud.syncStrava,
+  ]);
 
   const completedRuns = useMemo(
     () => sessions
@@ -899,6 +983,11 @@ function App() {
 
   function handleNavigate(nextView: View) {
     setView(nextView);
+    window.history.replaceState(
+      {},
+      "",
+      hrefForAppView(window.location.href, nextView),
+    );
     const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     window.scrollTo({ top: 0, behavior: reduceMotion ? "auto" : "smooth" });
   }
@@ -931,7 +1020,7 @@ function App() {
     <div className="min-h-dvh bg-paper text-ink lg:grid lg:grid-cols-[17rem_minmax(0,1fr)]">
       <Sidebar currentView={view} today={today} onNavigate={handleNavigate} />
 
-      <main className="min-w-0 pb-[calc(7rem+env(safe-area-inset-bottom))] lg:pb-10">
+      <main className="min-w-0 pb-[calc(5rem+env(safe-area-inset-bottom))] lg:pb-10">
         <header className="flex items-center justify-between border-b border-ink/15 px-5 py-4 sm:px-8 lg:px-10">
           <div>
             <p className="font-display text-xs font-semibold uppercase text-ink/50">Road to Bangsaen21</p>
@@ -968,7 +1057,7 @@ function App() {
         {view === "readiness" && <MorningReadinessView cloudEnabled={cloud.configured} latest={cloud.readinessHistory[0] || null} history={cloud.readinessHistory} loading={cloud.syncState === "loading"} onUpload={cloud.uploadReadinessScreenshot} onCreateManualDraft={emptyReadinessDraft} onConfirm={cloud.confirmReadiness} />}
         {view === "plan" && <PlanView today={today} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} checkIns={checkIns} completedSessionIds={completedSessionIds} activityActualsBySession={activityActualsBySession} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} morningReadiness={todayReadiness} adaptiveProposal={reviewProposal} adaptiveDecision={reviewDecision} lockedSessionIds={new Set(cloud.lockedSessionIds)} onAdaptiveDecision={(status) => handleAdaptiveDecision(reviewProposal, status)} onToggleSessionLock={(sessionId, locked) => void cloud.setSessionLocked(sessionId, locked).catch(reportSaveError)} />}
         {view === "upload" && <ActivityCenter activities={activities} plannedSessions={activityPlannedSessions} processingIds={cloud.processingActivityIds} loading={cloud.syncState === "loading"} error={cloud.cloudError} cloudEnabled={cloud.configured} adaptiveProposal={adaptiveProposal} onOpenPlan={() => handleNavigate("plan")} onUpload={cloud.uploadActivityFiles} onProcess={cloud.processActivity} onLinkSession={cloud.linkActivityToSession} onRetry={cloud.retryActivity} />}
-        {view === "profile" && <ProfileView today={today} metrics={metrics} onSaveThreshold={cloud.saveThreshold} onSaveBenchmark={cloud.saveBenchmark} targets={targets} stravaConnection={cloud.stravaConnection} stravaOperation={cloud.stravaOperation} stravaError={cloud.stravaError} onConnectStrava={cloud.connectStrava} onSyncStrava={cloud.syncStrava} onDisconnectStrava={cloud.disconnectStrava} onSignOut={cloud.session ? () => void cloud.signOut().catch(reportSaveError) : undefined} />}
+        {view === "profile" && <ProfileView today={today} metrics={metrics} onSaveThreshold={cloud.saveThreshold} onSaveBenchmark={cloud.saveBenchmark} targets={targets} stravaConnection={cloud.stravaConnection} stravaAnalysisStats={stravaAnalysisStats} stravaOperation={cloud.stravaOperation} stravaError={cloud.stravaError} onConnectStrava={cloud.connectStrava} onSyncStrava={cloud.syncStrava} onDisconnectStrava={cloud.disconnectStrava} onOpenActivities={() => handleNavigate("upload")} onSignOut={cloud.session ? () => void cloud.signOut().catch(reportSaveError) : undefined} />}
       </main>
 
       <MobileNav currentView={view} onNavigate={handleNavigate} />
@@ -1129,7 +1218,7 @@ function Sidebar({ currentView, today, onNavigate }: { currentView: View; today:
 function MobileNav({ currentView, onNavigate }: { currentView: View; onNavigate: (view: View) => void }) {
   return (
     <nav
-      className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-sheet/15 bg-ink pt-2 text-sheet lg:hidden"
+      className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 overflow-hidden border-t border-sheet/15 bg-ink text-sheet lg:hidden"
       style={{
         paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))",
         paddingLeft: "max(0.25rem, env(safe-area-inset-left))",
@@ -1147,12 +1236,13 @@ function MobileNav({ currentView, onNavigate }: { currentView: View; onNavigate:
             onClick={() => onNavigate(item.id)}
             aria-current={active ? "page" : undefined}
             className={cn(
-              "flex min-h-12 flex-col items-center justify-center gap-1 text-xs outline-none focus-visible:ring-2 focus-visible:ring-coral",
-              active ? "text-coral" : "text-sheet/55",
+              "relative flex min-h-14 min-w-0 touch-manipulation flex-col items-center justify-center gap-1 overflow-hidden px-1 py-1 text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-coral",
+              active ? "bg-sheet/10 text-coral" : "text-sheet/55",
             )}
           >
-            <Icon aria-hidden="true" className="size-5" />
-            {item.label}
+            {active && <span aria-hidden="true" className="absolute inset-x-3 top-0 h-0.5 bg-coral" />}
+            <Icon aria-hidden="true" className="size-5 shrink-0" />
+            <span className="max-w-full truncate whitespace-nowrap">{item.label}</span>
           </button>
         );
       })}
@@ -2275,11 +2365,13 @@ type ProfileViewProps = {
   onSaveBenchmark: (metrics: AthleteMetrics) => Promise<void>;
   targets: TrainingTargets;
   stravaConnection: StravaConnection | null;
+  stravaAnalysisStats: StravaAnalysisStats;
   stravaOperation: StravaOperation;
   stravaError: string;
   onConnectStrava: () => Promise<void>;
-  onSyncStrava: () => Promise<unknown>;
+  onSyncStrava: () => Promise<StravaSyncResult>;
   onDisconnectStrava: () => Promise<void>;
+  onOpenActivities: () => void;
   onSignOut?: () => void;
 };
 
@@ -2290,11 +2382,13 @@ function ProfileView({
   onSaveBenchmark,
   targets,
   stravaConnection,
+  stravaAnalysisStats,
   stravaOperation,
   stravaError,
   onConnectStrava,
   onSyncStrava,
   onDisconnectStrava,
+  onOpenActivities,
   onSignOut,
 }: ProfileViewProps) {
   const measuredDate = isIsoDate(metrics.measuredAt) ? metrics.measuredAt : null;
@@ -2332,11 +2426,13 @@ function ProfileView({
         </section>
         <ConnectionsPanel
           connection={stravaConnection}
+          analysisStats={stravaAnalysisStats}
           operation={stravaOperation}
           error={stravaError}
           onConnect={onConnectStrava}
           onSync={onSyncStrava}
           onDisconnect={onDisconnectStrava}
+          onOpenActivities={onOpenActivities}
         />
         <section className="mt-8" aria-labelledby="profile-races-heading">
           <div><p className="font-display text-xs font-semibold uppercase text-coral">2026 race calendar</p><h2 id="profile-races-heading" className="mt-1 font-display text-2xl font-semibold">สนามระหว่างทาง</h2></div>
@@ -2427,18 +2523,22 @@ function formatIntegrationTime(value: string | null) {
 
 function ConnectionsPanel({
   connection,
+  analysisStats,
   operation,
   error,
   onConnect,
   onSync,
   onDisconnect,
+  onOpenActivities,
 }: {
   connection: StravaConnection | null;
+  analysisStats: StravaAnalysisStats;
   operation: StravaOperation;
   error: string;
   onConnect: () => Promise<void>;
-  onSync: () => Promise<unknown>;
+  onSync: () => Promise<StravaSyncResult>;
   onDisconnect: () => Promise<void>;
+  onOpenActivities: () => void;
 }) {
   const busy = operation !== "idle";
   const connected = connection?.status === "connected";
@@ -2449,6 +2549,21 @@ function ConnectionsPanel({
       if (success) toast.success(success);
     } catch (nextError) {
       toast.error(nextError instanceof Error ? nextError.message : "เชื่อมต่อบริการไม่สำเร็จ");
+    }
+  }
+
+  async function runSync() {
+    try {
+      const result = await onSync();
+      const analyzed = result.imported + result.updated;
+      const details = [
+        analyzed > 0 ? `วิเคราะห์ ${analyzed}` : null,
+        result.skipped > 0 ? `ข้อมูลเดิม ${result.skipped}` : null,
+        result.failed > 0 ? `ไม่สำเร็จ ${result.failed}` : null,
+      ].filter(Boolean).join(" · ");
+      toast.success(details ? `Strava sync แล้ว · ${details}` : "ข้อมูล Strava เป็นเวอร์ชันล่าสุดแล้ว");
+    } catch (nextError) {
+      toast.error(nextError instanceof Error ? nextError.message : "ซิงก์ Strava ไม่สำเร็จ");
     }
   }
 
@@ -2503,17 +2618,74 @@ function ConnectionsPanel({
                 </div>
                 <div className="bg-fog p-3">
                   <dt className="text-xs text-ink/45">การนำเข้า</dt>
-                  <dd className="mt-1 font-medium">{connection.automaticSync ? "Webhook อัตโนมัติ" : "กด Sync เอง"}</dd>
+                  <dd className="mt-1 font-medium">
+                    {!connection.historyBackfilledAt
+                      ? "กำลังเติมประวัติ 90 วัน"
+                      : connection.automaticSync
+                        ? "Webhook อัตโนมัติ"
+                        : "กด Sync เอง"}
+                  </dd>
                 </div>
               </dl>
-              <p className="mt-4 text-sm leading-6 text-pretty text-ink/60">
-                กิจกรรมใหม่จะดึง pace, HR, power, cadence, elevation, laps และ streams เท่าที่ Strava ส่งให้
-              </p>
+              <div className="mt-4 border border-ink/20 bg-fog p-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <p className="font-display text-sm font-semibold">ข้อมูลที่พร้อมใช้กับ Coach</p>
+                    <p className="mt-1 text-xs leading-5 text-pretty text-ink/55">
+                      คำนวณ pace, HR/Power zone, Easy %, training load และ HR drift แล้ว
+                    </p>
+                  </div>
+                  <strong className="font-display text-3xl font-semibold tabular-nums">
+                    {analysisStats.analyzed}
+                  </strong>
+                </div>
+                <dl className="mt-4 grid grid-cols-2 gap-px bg-ink/15 text-xs sm:grid-cols-4">
+                  <div className="min-w-0 bg-sheet p-3">
+                    <dt className="text-ink/45">การวิ่ง</dt>
+                    <dd className="mt-1 font-display text-base font-semibold tabular-nums">
+                      {analysisStats.runs} · {analysisStats.runDistanceKm.toFixed(1)} กม.
+                    </dd>
+                  </div>
+                  <div className="min-w-0 bg-sheet p-3">
+                    <dt className="text-ink/45">Workout อื่น</dt>
+                    <dd className="mt-1 font-display text-base font-semibold tabular-nums">
+                      {analysisStats.workouts}
+                    </dd>
+                  </div>
+                  <div className="min-w-0 bg-sheet p-3">
+                    <dt className="text-ink/45">มี Heart rate</dt>
+                    <dd className="mt-1 font-display text-base font-semibold tabular-nums">
+                      {analysisStats.withHeartRate}
+                    </dd>
+                  </div>
+                  <div className="min-w-0 bg-sheet p-3">
+                    <dt className="text-ink/45">มี Power</dt>
+                    <dd className="mt-1 font-display text-base font-semibold tabular-nums">
+                      {analysisStats.withPower}
+                    </dd>
+                  </div>
+                </dl>
+                <div className="mt-4 flex flex-col gap-3 border-t border-ink/15 pt-4 sm:flex-row sm:items-center sm:justify-between">
+                  <p className="text-xs text-pretty text-ink/50">
+                    ล่าสุด {analysisStats.latestActivityDate
+                      ? formatThaiDate(analysisStats.latestActivityDate)
+                      : "ยังไม่มีกิจกรรม"}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={onOpenActivities}
+                    className="inline-flex min-h-11 items-center justify-center gap-2 bg-coral px-4 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/85 focus-visible:ring-2 focus-visible:ring-ink"
+                  >
+                    ดูผลวิเคราะห์กิจกรรม
+                    <ChevronRight aria-hidden="true" className="size-4" />
+                  </button>
+                </div>
+              </div>
               <div className="mt-5 flex flex-col gap-2 sm:flex-row">
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => void run(onSync, "ซิงก์กิจกรรมจาก Strava แล้ว")}
+                  onClick={() => void runSync()}
                   className="inline-flex min-h-11 flex-1 items-center justify-center gap-2 bg-ink px-4 font-display text-sm font-semibold text-sheet outline-none hover:bg-moss focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <RefreshCw aria-hidden="true" className={cn("size-4", operation === "syncing" && "animate-spin motion-reduce:animate-none")} />

@@ -9,13 +9,17 @@ import {
   hashOAuthState,
   hasExpectedWebhookSubscription,
   hasRequiredStravaScopes,
+  listStravaActivityBatch,
   newOAuthState,
   normalizeStravaScopes,
   oauthCallbackUrl,
   oauthStateExpiresAt,
+  parseSyncRequest,
   parseTokenEncryptionKey,
   parseWebhookEvent,
+  reanalyzeStoredStravaActivity,
   safeInternalReturnPath,
+  shouldSkipExistingStravaBackfillActivity,
   stravaAuthorizeUrl,
   webhookEventKey,
   type StravaServerConfiguration,
@@ -136,12 +140,156 @@ describe("Strava event and import helpers", () => {
     );
     assert.equal(
       defaultStravaSyncAfter("2026-07-28T00:00:00.000Z", now),
+      now - 90 * 24 * 60 * 60,
+    );
+    assert.equal(
+      defaultStravaSyncAfter(
+        "2026-07-28T00:00:00.000Z",
+        now,
+        "2026-07-29T00:00:00.000Z",
+      ),
       Date.parse("2026-07-25T00:00:00.000Z") / 1000,
     );
     assert.equal(
-      defaultStravaSyncAfter("2020-01-01T00:00:00.000Z", now),
+      defaultStravaSyncAfter(
+        "2020-01-01T00:00:00.000Z",
+        now,
+        "2026-07-01T00:00:00.000Z",
+      ),
       now - 90 * 24 * 60 * 60,
     );
+  });
+
+  it("uses bounded, mode-specific continuation cursors", () => {
+    const initial = parseSyncRequest({
+      mode: "sync",
+      maxActivities: 500,
+    });
+    assert.equal(initial.mode, "sync");
+    assert.equal(initial.maxActivities, 10);
+    assert.equal(initial.cursor, null);
+
+    const continuation = parseSyncRequest({
+      mode: "sync",
+      maxActivities: 1,
+      cursor: {
+        version: 1,
+        mode: "sync",
+        after: 1780000000,
+        before: 1785000000,
+        page: 3,
+        batchSize: 10,
+        processed: 20,
+        failed: 1,
+        historyBackfill: true,
+      },
+    });
+    assert.equal(continuation.maxActivities, 10);
+    assert.deepEqual(continuation.cursor, {
+      version: 1,
+      mode: "sync",
+      after: 1780000000,
+      before: 1785000000,
+      page: 3,
+      batchSize: 10,
+      processed: 20,
+      failed: 1,
+      historyBackfill: true,
+    });
+    assert.deepEqual(
+      parseSyncRequest({
+        mode: "reanalyze",
+        cursor: {
+          version: 1,
+          mode: "reanalyze",
+          offset: 10,
+          batchSize: 10,
+          processed: 10,
+          failed: 0,
+        },
+      }).cursor,
+      {
+        version: 1,
+        mode: "reanalyze",
+        offset: 10,
+        batchSize: 10,
+        processed: 10,
+        failed: 0,
+      },
+    );
+    assert.throws(() => parseSyncRequest({
+      mode: "reanalyze",
+      cursor: {
+        version: 1,
+        mode: "sync",
+        after: 1,
+        before: 2,
+        page: 1,
+        batchSize: 10,
+        processed: 0,
+        failed: 0,
+        historyBackfill: true,
+      },
+    }));
+    assert.throws(() => parseSyncRequest({ mode: "unsupported" }));
+  });
+
+  it("skips already-persisted detail requests only during history recovery", () => {
+    const existing = new Set(["99001"]);
+    assert.equal(
+      shouldSkipExistingStravaBackfillActivity(true, existing, 99001),
+      true,
+    );
+    assert.equal(
+      shouldSkipExistingStravaBackfillActivity(false, existing, 99001),
+      false,
+    );
+    assert.equal(
+      shouldSkipExistingStravaBackfillActivity(true, existing, 99002),
+      false,
+    );
+  });
+
+  it("probes the next bounded page so hasMore is exact", async () => {
+    const originalFetch = globalThis.fetch;
+    const requestedPages: number[] = [];
+    globalThis.fetch = (async (input) => {
+      const url = new URL(String(input));
+      const page = Number(url.searchParams.get("page"));
+      requestedPages.push(page);
+      const count = page === 1 ? 10 : page === 2 ? 1 : 0;
+      return Response.json(
+        Array.from({ length: count }, (_, index) => ({
+          id: page * 100 + index + 1,
+          name: `Activity ${page}-${index + 1}`,
+        })),
+      );
+    }) as typeof fetch;
+
+    try {
+      const first = await listStravaActivityBatch("access-token", {
+        after: 1780000000,
+        before: 1785000000,
+        page: 1,
+        batchSize: 10,
+      });
+      assert.equal(first.activities.length, 10);
+      assert.equal(first.hasMore, true);
+      assert.deepEqual(requestedPages, [1, 2]);
+
+      requestedPages.length = 0;
+      const second = await listStravaActivityBatch("access-token", {
+        after: 1780000000,
+        before: 1785000000,
+        page: 2,
+        batchSize: 10,
+      });
+      assert.equal(second.activities.length, 1);
+      assert.equal(second.hasMore, false);
+      assert.deepEqual(requestedPages, [2]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("normalizes a Strava activity through the shared analyzer and DB schema", () => {
@@ -201,5 +349,28 @@ describe("Strava event and import helpers", () => {
       },
       { hrMax: 209, ltHr: 192, ltPower: 299 },
     ));
+
+    const reanalyzed = reanalyzeStoredStravaActivity(
+      {
+        id: "7bf7d8bd-aa12-46ae-9c96-fd83e456830c",
+        user_id: "9f55bd38-5b8f-46de-9724-028d65b9fdb6",
+        strava_activity_id: 99001,
+        strava_athlete_id: 88001,
+        source_payload: imported.row.source_payload,
+        summary: imported.summary,
+      },
+      { hrMax: 205, ltHr: 180, ltPower: 280, vt1Hr: 160 },
+    );
+    assert.deepEqual(reanalyzed.thresholds, {
+      hrMax: 205,
+      ltHr: 180,
+      ltPower: 280,
+      vt1Hr: 160,
+    });
+    assert.equal(reanalyzed.sourceSha256, imported.summary.sourceSha256);
+    assert.notDeepEqual(
+      reanalyzed.heartRateZones,
+      imported.summary.heartRateZones,
+    );
   });
 });
