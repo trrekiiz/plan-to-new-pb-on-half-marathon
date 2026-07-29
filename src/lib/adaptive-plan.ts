@@ -182,6 +182,14 @@ function isUsableActivity(activity: ActivityRecord) {
     && !activity.duplicateOfFileId;
 }
 
+function heartRateCoverage(activity: ActivityRecord) {
+  if (!activity.summary || activity.summary.durationSeconds <= 0) return 0;
+  return Math.min(
+    1,
+    activity.summary.analysis.recordedHeartRateSeconds / activity.summary.durationSeconds,
+  );
+}
+
 export function activityUsesCurrentThresholds(activity: ActivityRecord, metrics: AthleteMetrics) {
   if (!activity.summary) return false;
   const thresholds = activity.summary.thresholds;
@@ -339,8 +347,10 @@ function recentHighLoadActivity(activities: readonly ActivityRecord[], today: Is
     })
     .filter((activity) => {
       const summary = activity.summary!;
+      const aboveEasySignal = heartRateCoverage(activity) >= 0.6
+        && (summary.analysis.aboveEasyHeartRatePercent ?? 0) >= 25;
       return summary.analysis.edwards.load >= 220
-        || (summary.analysis.aboveEasyHeartRatePercent ?? 0) >= 25;
+        || aboveEasySignal;
     })
     .sort((left, right) => left.summary!.startTime.localeCompare(right.summary!.startTime))
     .at(-1) ?? null;
@@ -457,14 +467,17 @@ export function buildAdaptivePlanProposal(options: BuildAdaptivePlanOptions): Ad
     });
     if (target) {
       const aboveEasy = highLoad.summary.analysis.aboveEasyHeartRatePercent ?? 0;
+      const coverage = heartRateCoverage(highLoad);
+      const aboveEasySignal = coverage >= 0.6 && aboveEasy >= 25;
       const reason: AdaptiveReason = {
-        code: aboveEasy >= 25 ? "easy_too_hard" : "high_activity_load",
-        message: aboveEasy >= 25
+        code: aboveEasySignal ? "easy_too_hard" : "high_activity_load",
+        message: aboveEasySignal
           ? "กิจกรรมล่าสุดใช้เวลาเหนือ Easy มากพอให้นับเป็นงานหนัก"
           : "กิจกรรมล่าสุดมี Edwards HR load สูง",
         evidence: {
           edwardsLoad: highLoad.summary.analysis.edwards.load,
           aboveEasyPercent: aboveEasy,
+          heartRateCoverage: Math.round(coverage * 100),
           activityDate,
         },
       };
@@ -591,7 +604,7 @@ export function buildAdaptivePlanProposal(options: BuildAdaptivePlanOptions): Ad
       const date = activity.summary?.activityDate;
       return isIsoDate(date ?? "")
         && date! <= options.today
-        && differenceInIsoDateDays(date as IsoDate, options.today) <= 21;
+        && differenceInIsoDateDays(date as IsoDate, options.today) <= 42;
     });
   const sourceActivityIds = sourceActivities.map((activity) => activity.id).sort();
   const baseFingerprint = fingerprint({
@@ -617,6 +630,7 @@ export function buildAdaptivePlanProposal(options: BuildAdaptivePlanOptions): Ad
         sessionId: effectiveSessionId(activity),
         activityDate: activity.summary?.activityDate ?? null,
         edwardsLoad: activity.summary?.analysis.edwards.load ?? null,
+        heartRateCoverage: activity.summary ? heartRateCoverage(activity) : null,
         easyPercent: activity.summary?.analysis.easyHeartRatePercent ?? null,
         aboveEasyPercent: activity.summary?.analysis.aboveEasyHeartRatePercent ?? null,
         heartRateDrift: activity.summary?.analysis.heartRateDrift?.percent ?? null,

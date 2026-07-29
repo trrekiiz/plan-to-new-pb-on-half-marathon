@@ -81,6 +81,7 @@ function activity({
   edwardsLoad = 80,
   easyPercent = 72,
   aboveEasyPercent = 10,
+  recordedHeartRateSeconds = 2_400,
 }: {
   id: string;
   date: string;
@@ -88,6 +89,7 @@ function activity({
   edwardsLoad?: number;
   easyPercent?: number;
   aboveEasyPercent?: number;
+  recordedHeartRateSeconds?: number;
 }): ActivityRecord {
   return {
     id,
@@ -125,7 +127,7 @@ function activity({
       heartRateZones: { basis: "lthr", threshold: 192, recordedSeconds: 2_400, zones: [] },
       powerZones: { basis: "lt_power", threshold: 299, recordedSeconds: 2_400, zones: [] },
       analysis: {
-        recordedHeartRateSeconds: 2_400,
+        recordedHeartRateSeconds,
         easyHeartRateRange: { min: 156, max: 168 },
         easyHeartRateSeconds: 1_700,
         easyHeartRatePercent: easyPercent,
@@ -186,6 +188,26 @@ test("high-load FIT data reduces the next mutable run and never rewrites past se
   const applied = applyAdaptivePlan(sessions, proposal);
   assert.equal(applied.find((session) => session.id === "2026-07-29:easy")?.adaptation?.decision, "reduce");
   assert.equal(applied.find((session) => session.id === "2026-07-28:easy")?.adaptation, undefined);
+});
+
+test("above-Easy percentage is ignored when heart-rate coverage is too sparse", () => {
+  const proposal = buildAdaptivePlanProposal({
+    sessions: weekSessions(),
+    activities: [activity({
+      id: "sparse-heart-rate",
+      date: "2026-07-28",
+      edwardsLoad: 80,
+      aboveEasyPercent: 90,
+      recordedHeartRateSeconds: 240,
+    })],
+    checkIns: {},
+    readinessHistory: [],
+    metrics,
+    today: "2026-07-29",
+  });
+
+  assert.equal(proposal.actionable, false);
+  assert.equal(proposal.reasons.some((reason) => reason.code === "easy_too_hard"), false);
 });
 
 test("pain creates a safety skip for the next run but keeps HYROX and race identities locked", () => {

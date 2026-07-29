@@ -47,6 +47,20 @@ type ActivityLinkOptions = {
   reason?: string | null;
 };
 
+type MutationContext = {
+  epoch: number;
+  userId: string;
+};
+
+type BackfillRetry = {
+  attempts: number;
+  kind: "initial" | "lease" | "threshold";
+  nextRetryAt: number;
+};
+
+const MAX_BACKFILL_ATTEMPTS = 3;
+const BACKFILL_RETRY_DELAYS_MS = [5_000, 30_000] as const;
+
 const readinessLabels = new Set<ReadinessLabel>(["poor", "low", "moderate", "high", "prime", "unknown"]);
 const workoutKinds = new Set<WorkoutKind>(["rest", "easy", "quality", "hyrox", "long", "race"]);
 const activityStatuses = new Set<ActivityProcessingStatus>(["uploaded", "processing", "ready", "failed"]);
@@ -205,7 +219,11 @@ function activityFromRow(row: Record<string, unknown>): ActivityRecord {
 }
 
 function activityThresholdsAreStale(activity: ActivityRecord, metrics: AthleteMetrics) {
-  if (activity.status !== "ready" || !activity.summary || activity.duplicateOfFileId) return false;
+  if (
+    (activity.status !== "ready" && activity.status !== "failed")
+    || !activity.summary
+    || activity.duplicateOfFileId
+  ) return false;
   const snapshot = activity.summary.thresholds;
   return snapshot.hrMax !== metrics.hrMax
     || snapshot.ltHr !== metrics.ltHr
@@ -338,18 +356,42 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
   const [coachRatings, setCoachRatings] = useState<CoachRatingEvent[]>([]);
   const [adaptivePlans, setAdaptivePlans] = useState<PersistedAdaptivePlan[]>([]);
   const [readinessHistory, setReadinessHistory] = useState<DailyReadiness[]>([]);
+  const [backfillRetryVersion, setBackfillRetryVersion] = useState(0);
   const hyroxSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const latestHyroxMutationRef = useRef(0);
   const optimisticHyroxDayRef = useRef<HyroxDay>("sat");
   const latestLockMutationRef = useRef(0);
   const optimisticLockedSessionIdsRef = useRef<string[]>([]);
   const processingActivitiesRef = useRef(new Set<string>());
-  const backfillAttemptedRef = useRef(new Set<string>());
+  const backfillRetriesRef = useRef(new Map<string, BackfillRetry>());
+  const uploadsRef = useRef<ActivityRecord[]>([]);
   const activityLinkQueuesRef = useRef(new Map<string, Promise<void>>());
   const activityLinkVersionsRef = useRef(new Map<string, number>());
   const pendingSaveCountRef = useRef(0);
   const pendingSaveErrorRef = useRef("");
   const loadGenerationRef = useRef(0);
+  const mutationEpochRef = useRef(0);
+  const activeUserIdRef = useRef<string | null>(null);
+
+  const updateMutationIdentity = useCallback((nextSession: Session | null) => {
+    const nextUserId = nextSession?.user.id ?? null;
+    if (activeUserIdRef.current === nextUserId) return;
+    mutationEpochRef.current += 1;
+    activeUserIdRef.current = nextUserId;
+  }, []);
+
+  const mutationContextFor = useCallback((userId: string): MutationContext => ({
+    epoch: mutationEpochRef.current,
+    userId,
+  }), []);
+
+  const mutationIsCurrent = useCallback((context: MutationContext) =>
+    context.epoch === mutationEpochRef.current
+    && context.userId === activeUserIdRef.current, []);
+
+  useEffect(() => {
+    uploadsRef.current = uploads;
+  }, [uploads]);
 
   useEffect(() => {
     if (!supabase) return;
@@ -358,6 +400,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     void supabase.auth.getSession().then(({ data, error }) => {
       if (!active) return;
       if (error) setCloudError(error.message);
+      updateMutationIdentity(data.session);
       setSession(data.session);
       setAuthReady(true);
       if (!data.session) {
@@ -368,18 +411,48 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
 
     const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       if (!active) return;
+      const identityChanged = activeUserIdRef.current !== (nextSession?.user.id ?? null);
+      updateMutationIdentity(nextSession);
       setSession(nextSession);
       setAuthReady(true);
+      if (identityChanged && nextSession) {
+        loadGenerationRef.current += 1;
+        setCheckIns({});
+        setUploads([]);
+        setProcessingActivityIds([]);
+        processingActivitiesRef.current.clear();
+        backfillRetriesRef.current.clear();
+        setBackfillRetryVersion((current) => current + 1);
+        activityLinkQueuesRef.current.clear();
+        activityLinkVersionsRef.current.clear();
+        hyroxSaveQueueRef.current = Promise.resolve();
+        latestHyroxMutationRef.current = 0;
+        latestLockMutationRef.current = 0;
+        pendingSaveCountRef.current = 0;
+        pendingSaveErrorRef.current = "";
+        setCoachRatings([]);
+        setAdaptivePlans([]);
+        setReadinessHistory([]);
+        setMetricsState(defaultMetrics);
+        optimisticHyroxDayRef.current = "sat";
+        optimisticLockedSessionIdsRef.current = [];
+        setHyroxDayState("sat");
+        setLockedSessionIds([]);
+        setDataReady(false);
+        setSyncState("loading");
+      }
       if (!nextSession) {
         loadGenerationRef.current += 1;
         setCheckIns({});
         setUploads([]);
         setProcessingActivityIds([]);
         processingActivitiesRef.current.clear();
-        backfillAttemptedRef.current.clear();
+        backfillRetriesRef.current.clear();
+        setBackfillRetryVersion((current) => current + 1);
         activityLinkQueuesRef.current.clear();
         activityLinkVersionsRef.current.clear();
         hyroxSaveQueueRef.current = Promise.resolve();
+        latestHyroxMutationRef.current = 0;
         pendingSaveCountRef.current = 0;
         pendingSaveErrorRef.current = "";
         setCoachRatings([]);
@@ -400,7 +473,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       active = false;
       listener.subscription.unsubscribe();
     };
-  }, [defaultMetrics]);
+  }, [defaultMetrics, updateMutationIdentity]);
 
   const loadCloudData = useCallback(async (user: User, generation: number) => {
     if (!supabase) return;
@@ -519,7 +592,11 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     };
   }, [loadCloudData, session?.user.id]);
 
-  const withSavingState = useCallback(async (mutation: () => Promise<void>) => {
+  const withSavingState = useCallback(async (
+    mutation: () => Promise<void>,
+    context: MutationContext,
+  ) => {
+    if (!mutationIsCurrent(context)) return;
     if (pendingSaveCountRef.current === 0) {
       pendingSaveErrorRef.current = "";
       setCloudError("");
@@ -529,16 +606,20 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     try {
       await mutation();
     } catch (error) {
-      pendingSaveErrorRef.current = errorMessage(error);
-      setCloudError(pendingSaveErrorRef.current);
+      if (mutationIsCurrent(context)) {
+        pendingSaveErrorRef.current = errorMessage(error);
+        setCloudError(pendingSaveErrorRef.current);
+      }
       throw error;
     } finally {
-      pendingSaveCountRef.current = Math.max(0, pendingSaveCountRef.current - 1);
-      if (pendingSaveCountRef.current === 0) {
-        setSyncState(pendingSaveErrorRef.current ? "error" : "synced");
+      if (mutationIsCurrent(context)) {
+        pendingSaveCountRef.current = Math.max(0, pendingSaveCountRef.current - 1);
+        if (pendingSaveCountRef.current === 0) {
+          setSyncState(pendingSaveErrorRef.current ? "error" : "synced");
+        }
       }
     }
-  }, []);
+  }, [mutationIsCurrent]);
 
   async function signInWithEmail(email: string) {
     if (!supabase) throw new Error("ยังไม่ได้ตั้งค่า Supabase");
@@ -562,24 +643,30 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     optimisticHyroxDayRef.current = day;
     setHyroxDayState(day);
     const client = supabase;
-    if (!client || !session) return;
+    const cloudSession = session;
+    if (!client || !cloudSession) return;
+    const context = mutationContextFor(cloudSession.user.id);
 
     const queuedSave = hyroxSaveQueueRef.current
       .catch(() => undefined)
       .then(() => withSavingState(async () => {
+        if (!mutationIsCurrent(context)) return;
         const { error } = await client.from("weekly_plan_preferences").upsert({
-          user_id: session.user.id,
+          user_id: cloudSession.user.id,
           week_start: currentWeekStart,
           hyrox_day: day,
         }, { onConflict: "user_id,week_start" });
         if (error) throw error;
-      }));
+      }, context));
     hyroxSaveQueueRef.current = queuedSave;
 
     try {
       await queuedSave;
     } catch (error) {
-      if (latestHyroxMutationRef.current === mutationId) {
+      if (
+        mutationIsCurrent(context)
+        && latestHyroxMutationRef.current === mutationId
+      ) {
         optimisticHyroxDayRef.current = previous;
         setHyroxDayState(previous);
       }
@@ -604,25 +691,31 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     optimisticLockedSessionIdsRef.current = next;
     setLockedSessionIds(next);
     const client = supabase;
-    if (!client || !session) return;
+    const cloudSession = session;
+    if (!client || !cloudSession) return;
+    const context = mutationContextFor(cloudSession.user.id);
 
     const queuedSave = hyroxSaveQueueRef.current
       .catch(() => undefined)
       .then(() => withSavingState(async () => {
+        if (!mutationIsCurrent(context)) return;
         const { error } = await client.from("weekly_plan_preferences").upsert({
-          user_id: session.user.id,
+          user_id: cloudSession.user.id,
           week_start: currentWeekStart,
           hyrox_day: optimisticHyroxDayRef.current,
           locked_session_ids: next,
         }, { onConflict: "user_id,week_start" });
         if (error) throw error;
-      }));
+      }, context));
     hyroxSaveQueueRef.current = queuedSave;
 
     try {
       await queuedSave;
     } catch (error) {
-      if (latestLockMutationRef.current === mutationId) {
+      if (
+        mutationIsCurrent(context)
+        && latestLockMutationRef.current === mutationId
+      ) {
         optimisticLockedSessionIdsRef.current = previous;
         setLockedSessionIds(previous);
       }
@@ -663,12 +756,15 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     ]);
 
     const client = supabase;
-    if (!client || !session) return optimistic;
+    const cloudSession = session;
+    if (!client || !cloudSession) return optimistic;
+    const context = mutationContextFor(cloudSession.user.id);
     try {
       let saved: PersistedAdaptivePlan | null = null;
       await withSavingState(async () => {
+        if (!mutationIsCurrent(context)) return;
         const { data, error } = await client.from("coach_recommendations").upsert({
-          user_id: session.user.id,
+          user_id: cloudSession.user.id,
           engine: "adaptive-plan",
           engine_version: proposal.engineVersion,
           recommendation_key: proposal.recommendationKey,
@@ -690,16 +786,18 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
         if (error) throw error;
         saved = adaptivePlanFromRow(data as Record<string, unknown>);
         if (!saved) throw new Error("ผลบันทึก Adaptive Plan ไม่ถูกต้อง");
-      });
+      }, context);
+      const savedPlan = saved as PersistedAdaptivePlan | null;
+      if (!mutationIsCurrent(context) || !savedPlan) return optimistic;
       setAdaptivePlans((current) => [
-        saved!,
+        savedPlan,
         ...current.filter(
           (plan) => plan.proposal.recommendationKey !== proposal.recommendationKey,
         ),
       ]);
-      return saved!;
+      return savedPlan;
     } catch (error) {
-      setAdaptivePlans(previous);
+      if (mutationIsCurrent(context)) setAdaptivePlans(previous);
       throw error;
     }
   }
@@ -708,9 +806,12 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     const previous = metrics;
     setMetricsState(nextMetrics);
     const client = supabase;
-    if (!client || !session) return;
+    const cloudSession = session;
+    if (!client || !cloudSession) return;
+    const context = mutationContextFor(cloudSession.user.id);
     try {
       await withSavingState(async () => {
+        if (!mutationIsCurrent(context)) return;
         const { error } = await client.rpc("record_threshold", {
           p_hr_max: nextMetrics.hrMax,
           p_lt_hr: nextMetrics.ltHr,
@@ -726,13 +827,15 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
           p_weight_kg: nextMetrics.weightKg,
         });
         if (error) throw error;
-      });
+      }, context);
+      if (!mutationIsCurrent(context)) return;
       // Clear only after the profile mutation commits. The activity effect will
       // then re-run against the new threshold snapshot rather than claiming a
       // still-current analysis while this mutation is in flight.
-      backfillAttemptedRef.current.clear();
+      backfillRetriesRef.current.clear();
+      setBackfillRetryVersion((current) => current + 1);
     } catch (error) {
-      setMetricsState(previous);
+      if (mutationIsCurrent(context)) setMetricsState(previous);
       throw error;
     }
   }
@@ -741,18 +844,21 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     const previous = metrics;
     setMetricsState(nextMetrics);
     const client = supabase;
-    if (!client || !session) return;
+    const cloudSession = session;
+    if (!client || !cloudSession) return;
+    const context = mutationContextFor(cloudSession.user.id);
     try {
       await withSavingState(async () => {
+        if (!mutationIsCurrent(context)) return;
         const { error } = await client.from("athlete_profiles").update({
           benchmark_date: nextMetrics.benchmarkDate ?? null,
           benchmark_distance_km: nextMetrics.benchmarkDistanceKm ?? null,
           benchmark_time_seconds: nextMetrics.benchmarkTimeSeconds ?? null,
-        }).eq("user_id", session.user.id);
+        }).eq("user_id", cloudSession.user.id);
         if (error) throw error;
-      });
+      }, context);
     } catch (error) {
-      setMetricsState(previous);
+      if (mutationIsCurrent(context)) setMetricsState(previous);
       throw error;
     }
   }
@@ -771,11 +877,14 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     const previous = checkIns[sessionId];
     setCheckIns((current) => ({ ...current, [sessionId]: checkIn }));
     const client = supabase;
-    if (!client || !session) return;
+    const cloudSession = session;
+    if (!client || !cloudSession) return;
+    const context = mutationContextFor(cloudSession.user.id);
     try {
       await withSavingState(async () => {
+        if (!mutationIsCurrent(context)) return;
         const { error } = await client.from("workout_checkins").upsert({
-          user_id: session.user.id,
+          user_id: cloudSession.user.id,
           session_id: sessionId,
           planned_for: checkIn.plannedFor,
           workout_kind: checkIn.workoutKind,
@@ -789,14 +898,16 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
           completed_at: checkIn.completedAt || new Date().toISOString(),
         }, { onConflict: "user_id,planned_for,workout_kind" });
         if (error) throw error;
-      });
+      }, context);
     } catch (error) {
-      setCheckIns((current) => {
-        const next = { ...current };
-        if (previous) next[sessionId] = previous;
-        else delete next[sessionId];
-        return next;
-      });
+      if (mutationIsCurrent(context)) {
+        setCheckIns((current) => {
+          const next = { ...current };
+          if (previous) next[sessionId] = previous;
+          else delete next[sessionId];
+          return next;
+        });
+      }
       throw error;
     }
   }
@@ -808,46 +919,56 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       : coachRatings.filter((item) => item.recommendationId !== recommendationId);
     setCoachRatings(next);
     const client = supabase;
-    if (!client || !session) return;
+    const cloudSession = session;
+    if (!client || !cloudSession) return;
+    const context = mutationContextFor(cloudSession.user.id);
     try {
       await withSavingState(async () => {
+        if (!mutationIsCurrent(context)) return;
         if (!event) {
-          const { error } = await client.from("coach_ratings").delete().eq("user_id", session.user.id).eq("recommendation_id", recommendationId);
+          const { error } = await client.from("coach_ratings").delete().eq("user_id", cloudSession.user.id).eq("recommendation_id", recommendationId);
           if (error) throw error;
           return;
         }
         const { error } = await client.from("coach_ratings").upsert({
-          user_id: session.user.id,
+          user_id: cloudSession.user.id,
           recommendation_id: event.recommendationId,
           rating: event.rating,
           created_at: event.createdAt,
         }, { onConflict: "user_id,recommendation_id" });
         if (error) throw error;
-      });
+      }, context);
     } catch (error) {
-      setCoachRatings(previous);
+      if (mutationIsCurrent(context)) setCoachRatings(previous);
       throw error;
     }
   }
 
   const refreshActivity = useCallback(async (activityId: string) => {
     const client = supabase;
-    if (!client || !session) return null;
+    const cloudSession = session;
+    if (!client || !cloudSession) return null;
+    const context = mutationContextFor(cloudSession.user.id);
+    if (!mutationIsCurrent(context)) return null;
     const { data, error } = await client
       .from("activity_files")
       .select("*")
-      .eq("user_id", session.user.id)
+      .eq("user_id", cloudSession.user.id)
       .eq("id", activityId)
       .single();
     if (error) throw error;
+    if (!mutationIsCurrent(context)) return null;
     const activity = activityFromRow(data as Record<string, unknown>);
     setUploads((current) => current.map((item) => item.id === activityId ? activity : item));
     return activity;
-  }, [session]);
+  }, [mutationContextFor, mutationIsCurrent, session]);
 
   const processActivity = useCallback(async (activityId: string) => {
     const client = supabase;
-    if (!client || !session) throw new Error("ต้องเข้าสู่ระบบก่อนวิเคราะห์กิจกรรม");
+    const cloudSession = session;
+    if (!client || !cloudSession) throw new Error("ต้องเข้าสู่ระบบก่อนวิเคราะห์กิจกรรม");
+    const context = mutationContextFor(cloudSession.user.id);
+    if (!mutationIsCurrent(context)) return;
     if (processingActivitiesRef.current.has(activityId)) return;
 
     processingActivitiesRef.current.add(activityId);
@@ -856,7 +977,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       const response = await fetch("/api/activity/process", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${session.access_token}`,
+          Authorization: `Bearer ${cloudSession.access_token}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ fileId: activityId }),
@@ -870,6 +991,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
           processedAt?: string;
         };
       };
+      if (!mutationIsCurrent(context)) return;
       let responseApplied = false;
       if (
         response.ok
@@ -900,16 +1022,20 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
         throw new Error("วิเคราะห์สำเร็จ แต่ยังดึงผลกลับมาแสดงไม่ได้ กรุณาลองใหม่");
       }
     } catch (error) {
+      if (!mutationIsCurrent(context)) return;
       await refreshActivity(activityId).catch(() => null);
       throw error;
     } finally {
-      processingActivitiesRef.current.delete(activityId);
-      setProcessingActivityIds((current) => current.filter((id) => id !== activityId));
+      if (mutationIsCurrent(context)) {
+        processingActivitiesRef.current.delete(activityId);
+        setProcessingActivityIds((current) => current.filter((id) => id !== activityId));
+      }
     }
-  }, [refreshActivity, session]);
+  }, [mutationContextFor, mutationIsCurrent, refreshActivity, session]);
 
   const retryActivity = useCallback(async (activityId: string) => {
-    backfillAttemptedRef.current.add(activityId);
+    backfillRetriesRef.current.delete(activityId);
+    setBackfillRetryVersion((current) => current + 1);
     await processActivity(activityId);
   }, [processActivity]);
 
@@ -919,30 +1045,38 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     options: ActivityLinkOptions = {},
   ) => {
     const client = supabase;
-    if (!client || !session) throw new Error("ต้องเข้าสู่ระบบก่อนจับคู่ session");
+    const cloudSession = session;
+    if (!client || !cloudSession) throw new Error("ต้องเข้าสู่ระบบก่อนจับคู่ session");
+    const context = mutationContextFor(cloudSession.user.id);
+    if (!mutationIsCurrent(context)) return;
     const requestedSource = options.source ?? "manual";
     const source = sessionId ? requestedSource : null;
     const confidence = source === "auto" ? options.confidence ?? null : null;
     const reason = source === "auto" ? options.reason ?? null : null;
+    const previousActivity = uploadsRef.current.find((activity) => activity.id === activityId) ?? null;
     const version = (activityLinkVersionsRef.current.get(activityId) ?? 0) + 1;
     activityLinkVersionsRef.current.set(activityId, version);
-    setUploads((current) => current.map((activity) =>
-      activity.id === activityId
-        ? {
-            ...activity,
-            linkedSessionId: sessionId,
-            linkSource: source,
-            matchConfidence: confidence,
-            matchReason: reason,
-            matchedAt: sessionId ? new Date().toISOString() : null,
-            autoMatchDismissedAt: !sessionId && requestedSource === "manual"
-              ? new Date().toISOString()
-              : null,
-          }
-        : activity));
+    const matchedAt = sessionId ? new Date().toISOString() : null;
+    const autoMatchDismissedAt = !sessionId && requestedSource === "manual"
+      ? new Date().toISOString()
+      : null;
+    const applyOptimisticLink = (activity: ActivityRecord) => activity.id === activityId
+      ? {
+          ...activity,
+          linkedSessionId: sessionId,
+          linkSource: source,
+          matchConfidence: confidence,
+          matchReason: reason,
+          matchedAt,
+          autoMatchDismissedAt,
+        }
+      : activity;
+    uploadsRef.current = uploadsRef.current.map(applyOptimisticLink);
+    setUploads((current) => current.map(applyOptimisticLink));
 
     const previousRequest = activityLinkQueuesRef.current.get(activityId) ?? Promise.resolve();
     const request = previousRequest.catch(() => undefined).then(async () => {
+      if (!mutationIsCurrent(context)) return;
       const { data, error } = await client.rpc("set_activity_file_session", {
         p_file_id: activityId,
         p_planned_session_id: sessionId,
@@ -958,52 +1092,157 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     try {
       await request;
     } catch (error) {
-      if (activityLinkVersionsRef.current.get(activityId) !== version) return;
-      await refreshActivity(activityId).catch(() => null);
+      if (
+        !mutationIsCurrent(context)
+        || activityLinkVersionsRef.current.get(activityId) !== version
+      ) return;
+      const refreshed = await refreshActivity(activityId).catch(() => null);
+      if (!refreshed && previousActivity && mutationIsCurrent(context)) {
+        uploadsRef.current = uploadsRef.current.map((activity) =>
+          activity.id === activityId ? previousActivity : activity);
+        setUploads((current) => current.map((activity) =>
+          activity.id === activityId ? previousActivity : activity));
+      }
       throw error;
     } finally {
-      if (activityLinkQueuesRef.current.get(activityId) === request) {
+      if (
+        mutationIsCurrent(context)
+        && activityLinkQueuesRef.current.get(activityId) === request
+      ) {
         activityLinkQueuesRef.current.delete(activityId);
       }
     }
-  }, [refreshActivity, session]);
+  }, [
+    mutationContextFor,
+    mutationIsCurrent,
+    refreshActivity,
+    session,
+  ]);
+
+  const runBackfillActivity = useCallback(async (
+    activity: ActivityRecord,
+    kind: BackfillRetry["kind"],
+  ) => {
+    const cloudSession = session;
+    if (!cloudSession) return;
+    const context = mutationContextFor(cloudSession.user.id);
+    if (!mutationIsCurrent(context)) return;
+
+    const previous = backfillRetriesRef.current.get(activity.id);
+    const attempt = (previous?.attempts ?? 0) + 1;
+    if (attempt > MAX_BACKFILL_ATTEMPTS) return;
+    const retryKind = previous?.kind ?? kind;
+    backfillRetriesRef.current.set(activity.id, {
+      attempts: attempt,
+      kind: retryKind,
+      nextRetryAt: Number.POSITIVE_INFINITY,
+    });
+
+    try {
+      await processActivity(activity.id);
+      if (!mutationIsCurrent(context)) return;
+      // Keep the attempt count until React has received the refreshed row.
+      // If the API returned an analysis made with an older threshold snapshot,
+      // the effect can retry it without resetting into an unbounded loop.
+      backfillRetriesRef.current.set(activity.id, {
+        attempts: attempt,
+        kind: retryKind,
+        nextRetryAt: Date.now() + 1_000,
+      });
+    } catch {
+      if (!mutationIsCurrent(context)) return;
+      const retryDelay = BACKFILL_RETRY_DELAYS_MS[attempt - 1];
+      backfillRetriesRef.current.set(activity.id, {
+        attempts: attempt,
+        kind: retryKind,
+        nextRetryAt: retryDelay === undefined
+          ? Number.POSITIVE_INFINITY
+          : Date.now() + retryDelay,
+      });
+    } finally {
+      if (mutationIsCurrent(context)) {
+        setBackfillRetryVersion((current) => current + 1);
+      }
+    }
+  }, [mutationContextFor, mutationIsCurrent, processActivity, session]);
 
   useEffect(() => {
     if (!session || !dataReady || syncState === "saving") return;
+    const now = Date.now();
+    const needsAutomaticProcessing = (activity: ActivityRecord) => {
+      const retry = backfillRetriesRef.current.get(activity.id);
+      return activity.status === "uploaded"
+        || processingLeaseExpired(activity)
+        || activityThresholdsAreStale(activity, metrics)
+        || (activity.status === "failed" && retry?.kind === "threshold");
+    };
+    const retryIsReady = (activity: ActivityRecord) => {
+      const retry = backfillRetriesRef.current.get(activity.id);
+      return !retry
+        || (
+          retry.attempts < MAX_BACKFILL_ATTEMPTS
+          && retry.nextRetryAt <= now
+        );
+    };
     const pending = uploads
       .filter((activity) =>
-        (
-          activity.status === "uploaded"
-          || processingLeaseExpired(activity)
-          || activityThresholdsAreStale(activity, metrics)
-        )
-        && !backfillAttemptedRef.current.has(activity.id)
+        needsAutomaticProcessing(activity)
+        && retryIsReady(activity)
         && !processingActivitiesRef.current.has(activity.id))
       .slice(0, 2);
     if (pending.length === 0) {
-      const nextLease = uploads
+      const nextWakeAt = uploads
         .filter((activity) =>
-          activity.status === "processing"
-          && !backfillAttemptedRef.current.has(activity.id)
-          && !processingActivitiesRef.current.has(activity.id))
-        .map((activity) => ({
-          id: activity.id,
-          expiresAt: Date.parse(activity.processingLeaseExpiresAt || ""),
-        }))
-        .filter((lease) => Number.isFinite(lease.expiresAt))
-        .sort((left, right) => left.expiresAt - right.expiresAt)[0];
-      if (!nextLease) return;
+          !processingActivitiesRef.current.has(activity.id)
+          && (
+            needsAutomaticProcessing(activity)
+            || activity.status === "processing"
+          ))
+        .flatMap((activity) => {
+          const retry = backfillRetriesRef.current.get(activity.id);
+          const wakeTimes: number[] = [];
+          if (
+            retry
+            && retry.attempts < MAX_BACKFILL_ATTEMPTS
+            && Number.isFinite(retry.nextRetryAt)
+            && retry.nextRetryAt > now
+          ) {
+            wakeTimes.push(retry.nextRetryAt);
+          }
+          if (activity.status === "processing") {
+            const leaseExpiry = Date.parse(activity.processingLeaseExpiresAt || "");
+            if (Number.isFinite(leaseExpiry) && leaseExpiry > now) {
+              wakeTimes.push(leaseExpiry + 100);
+            }
+          }
+          return wakeTimes;
+        })
+        .sort((left, right) => left - right)[0];
+      if (!nextWakeAt) return;
       const timer = window.setTimeout(() => {
-        if (processingActivitiesRef.current.has(nextLease.id)) return;
-        backfillAttemptedRef.current.add(nextLease.id);
-        void processActivity(nextLease.id).catch(() => undefined);
-      }, Math.max(100, nextLease.expiresAt - Date.now() + 100));
+        setBackfillRetryVersion((current) => current + 1);
+      }, Math.max(100, nextWakeAt - Date.now()));
       return () => window.clearTimeout(timer);
     }
 
-    pending.forEach((activity) => backfillAttemptedRef.current.add(activity.id));
-    void Promise.allSettled(pending.map((activity) => processActivity(activity.id)));
-  }, [dataReady, metrics, processActivity, session, syncState, uploads]);
+    pending.forEach((activity) => {
+      const kind: BackfillRetry["kind"] = activityThresholdsAreStale(activity, metrics)
+        || backfillRetriesRef.current.get(activity.id)?.kind === "threshold"
+        ? "threshold"
+        : activity.status === "processing"
+          ? "lease"
+          : "initial";
+      void runBackfillActivity(activity, kind);
+    });
+  }, [
+    backfillRetryVersion,
+    dataReady,
+    metrics,
+    runBackfillActivity,
+    session,
+    syncState,
+    uploads,
+  ]);
 
   async function uploadActivityFiles(files: File[]) {
     const accepted = files.filter((file) => /\.(fit|gpx|tcx)$/i.test(file.name));
@@ -1011,7 +1250,8 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     if (accepted.some((file) => file.size > 50 * 1024 * 1024)) throw new Error("แต่ละไฟล์ต้องมีขนาดไม่เกิน 50 MB");
 
     const client = supabase;
-    if (!client || !session) {
+    const cloudSession = session;
+    if (!client || !cloudSession) {
       const uploadedAt = new Date().toISOString();
       setUploads((current) => [
         ...accepted.map((file): ActivityRecord => ({
@@ -1028,10 +1268,11 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       ]);
       return;
     }
+    const context = mutationContextFor(cloudSession.user.id);
 
     const records: ActivityRecord[] = [];
     const revealAndProcessUploadedRecords = () => {
-      if (!records.length) return;
+      if (!records.length || !mutationIsCurrent(context)) return;
       setUploads((current) => {
         const known = new Set(current.map((activity) => activity.id));
         return [
@@ -1039,27 +1280,30 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
           ...current,
         ];
       });
-      records.forEach((record) => backfillAttemptedRef.current.add(record.id));
-      void Promise.allSettled(records.map((record) => processActivity(record.id)));
+      records.forEach((record) => {
+        void runBackfillActivity(record, "initial");
+      });
     };
 
     try {
       await withSavingState(async () => {
         for (const file of accepted) {
+          if (!mutationIsCurrent(context)) return;
           const extension = file.name.split(".").pop()?.toLowerCase() as ActivityFileType;
           const id = crypto.randomUUID();
-          const storagePath = `${session.user.id}/${id}.${extension}`;
+          const storagePath = `${cloudSession.user.id}/${id}.${extension}`;
           const { error: uploadError } = await client.storage.from("activity-files").upload(storagePath, file, {
             cacheControl: "3600",
             contentType: file.type || "application/octet-stream",
             upsert: false,
           });
           if (uploadError) throw uploadError;
+          if (!mutationIsCurrent(context)) return;
 
           const uploadedAt = new Date().toISOString();
           const { error: rowError } = await client.from("activity_files").insert({
             id,
-            user_id: session.user.id,
+            user_id: cloudSession.user.id,
             original_name: file.name,
             size_bytes: file.size,
             storage_path: storagePath,
@@ -1071,6 +1315,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
             await client.storage.from("activity-files").remove([storagePath]);
             throw rowError;
           }
+          if (!mutationIsCurrent(context)) return;
           records.push({
             id,
             name: file.name,
@@ -1080,7 +1325,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
             fileType: extension,
           });
         }
-      });
+      }, context);
     } catch (error) {
       revealAndProcessUploadedRecords();
       throw error;
@@ -1094,22 +1339,27 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     const capturedOn = localDateString();
     const prepared = await prepareReadinessScreenshot(file);
     const client = supabase;
+    const cloudSession = session;
 
-    if (!client || !session) {
+    if (!client || !cloudSession) {
       return {
         ...emptyReadinessDraft(capturedOn),
         imageName: originalName,
         parseError: "Preview mode ยังเรียก AI ไม่ได้ กรุณากรอกค่าจากภาพด้วยตนเอง",
       };
     }
+    const context = mutationContextFor(cloudSession.user.id);
+    if (!mutationIsCurrent(context)) {
+      throw new Error("session เปลี่ยนระหว่างเตรียมภาพ กรุณาลองใหม่");
+    }
 
-    setSyncState("saving");
-    setCloudError("");
     const importId = crypto.randomUUID();
     const extension = prepared.type === "image/png" ? "png" : prepared.type === "image/jpeg" ? "jpg" : "webp";
-    const storagePath = `${session.user.id}/${capturedOn}/${importId}.${extension}`;
+    const storagePath = `${cloudSession.user.id}/${capturedOn}/${importId}.${extension}`;
+    let parsedDraft: ReadinessDraft | null = null;
 
-    try {
+    await withSavingState(async () => {
+      if (!mutationIsCurrent(context)) return;
       const { error: uploadError } = await client.storage
         .from("readiness-screenshots")
         .upload(storagePath, prepared, {
@@ -1118,10 +1368,13 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
           upsert: false,
         });
       if (uploadError) throw uploadError;
+      if (!mutationIsCurrent(context)) {
+        throw new Error("session เปลี่ยนระหว่างอัปโหลดภาพ");
+      }
 
       const { error: insertError } = await client.from("readiness_imports").insert({
         id: importId,
-        user_id: session.user.id,
+        user_id: cloudSession.user.id,
         captured_on: capturedOn,
         storage_path: storagePath,
         original_name: originalName,
@@ -1138,7 +1391,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
         const response = await fetch("/api/readiness/parse", {
           method: "POST",
           headers: {
-            Authorization: `Bearer ${session.access_token}`,
+            Authorization: `Bearer ${cloudSession.access_token}`,
             "Content-Type": "application/json",
           },
           body: JSON.stringify({ importId }),
@@ -1149,23 +1402,28 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
           data?: Partial<ParsedReadinessPayload>;
         };
         if (!response.ok) throw new Error(body.error || "AI อ่านภาพไม่สำเร็จ");
-        setSyncState("synced");
-        return draftFromParsed(body.parsed || body.data || null, capturedOn, importId, originalName);
+        parsedDraft = draftFromParsed(
+          body.parsed || body.data || null,
+          capturedOn,
+          importId,
+          originalName,
+        );
       } catch (parseError) {
         const message = errorMessage(parseError);
-        setSyncState("synced");
-        return {
+        parsedDraft = {
           ...emptyReadinessDraft(capturedOn),
           importId,
           imageName: originalName,
           parseError: `${message} — ภาพถูกเก็บแล้วและยังกรอกค่าเองได้`,
         };
       }
-    } catch (error) {
-      setCloudError(errorMessage(error));
-      setSyncState("error");
-      throw error;
+    }, context);
+
+    const result = parsedDraft as ReadinessDraft | null;
+    if (!result) {
+      throw new Error("session เปลี่ยนระหว่างอ่านภาพ กรุณาลองใหม่");
     }
+    return result;
   }
 
   async function confirmReadiness(draft: ReadinessDraft) {
@@ -1178,7 +1436,8 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     assertRange("Work stress", draft.workStress, 1, 5);
 
     const client = supabase;
-    if (!client || !session) {
+    const cloudSession = session;
+    if (!client || !cloudSession) {
       const previewRow: DailyReadiness = {
         ...draft,
         id: `preview:${draft.readinessDate}`,
@@ -1192,11 +1451,13 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       ]));
       return;
     }
+    const context = mutationContextFor(cloudSession.user.id);
 
     await withSavingState(async () => {
+      if (!mutationIsCurrent(context)) return;
       const confirmedAt = new Date().toISOString();
       const { data, error } = await client.from("daily_readiness").upsert({
-        user_id: session.user.id,
+        user_id: cloudSession.user.id,
         readiness_date: draft.readinessDate,
         readiness_score: draft.readinessScore,
         readiness_label: draft.readinessLabel,
@@ -1219,6 +1480,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       if (error) throw error;
 
       if (draft.importId) {
+        if (!mutationIsCurrent(context)) return;
         const { data: importConfirmed, error: importError } = await client.rpc("confirm_readiness_import", {
           p_import_id: draft.importId,
         });
@@ -1226,12 +1488,13 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
         if (importConfirmed !== true) throw new Error("ไม่พบภาพ Readiness ที่ต้องการยืนยัน");
       }
 
+      if (!mutationIsCurrent(context)) return;
       const saved = readinessFromRow(data as Record<string, unknown>);
       setReadinessHistory((current) => sortReadinessHistory([
         saved,
         ...current.filter((item) => item.readinessDate !== saved.readinessDate),
       ]));
-    });
+    }, context);
   }
 
   return {

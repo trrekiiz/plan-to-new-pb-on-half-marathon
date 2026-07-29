@@ -22,6 +22,8 @@ import {
 } from "lucide-react";
 import { useId, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
+import type { AdaptivePlanProposal } from "../lib/adaptive-plan";
+import type { SessionPrescription } from "../lib/training-plan";
 import { cn } from "../lib/utils";
 import type {
   ActivityLap,
@@ -41,7 +43,9 @@ export type ActivityCenterProps = {
   loading?: boolean;
   error?: string;
   cloudEnabled?: boolean;
+  adaptiveProposal?: AdaptivePlanProposal | null;
   onSelectActivity?: (activityId: string) => void;
+  onOpenPlan?: () => void;
   onUpload: (files: File[]) => void | Promise<void>;
   onProcess: (activityId: string) => void | Promise<void>;
   onLinkSession: (activityId: string, sessionId: string | null) => void | Promise<void>;
@@ -615,6 +619,96 @@ function FeedbackPanel({ feedback }: { feedback: ActivityFeedback | null | undef
   );
 }
 
+function formatPlanPrescription(value: SessionPrescription) {
+  if (value.execution === "skip") return "พัก / ข้าม session";
+  const duration = value.durationRangeMinutes
+    ? `${value.durationRangeMinutes[0]}–${value.durationRangeMinutes[1]} นาที`
+    : value.durationMinutes
+      ? `${value.durationMinutes} นาที`
+      : null;
+  const effort = value.rpeRange ? `RPE ${value.rpeRange[0]}–${value.rpeRange[1]}` : null;
+  return [duration, effort].filter(Boolean).join(" · ") || "คง prescription เดิม";
+}
+
+function PlanImpactPanel({
+  activity,
+  proposal,
+  onOpenPlan,
+}: {
+  activity: ActivityRecord;
+  proposal: AdaptivePlanProposal | null | undefined;
+  onOpenPlan?: () => void;
+}) {
+  const included = Boolean(proposal?.sourceActivityIds.includes(activity.id));
+  const changes = included ? proposal?.changes ?? [] : [];
+
+  if (!included) {
+    return (
+      <section aria-labelledby="plan-impact-heading" className="border border-ink/20 bg-sheet p-5 sm:p-6">
+        <p className="font-display text-xs font-semibold uppercase text-ink/45">Plan impact</p>
+        <h3 id="plan-impact-heading" className="mt-1 font-display text-xl font-semibold text-balance">
+          วิเคราะห์ไฟล์แล้ว แต่ยังไม่ใช้เปลี่ยนสัปดาห์นี้
+        </h3>
+        <p className="mt-2 text-sm leading-6 text-pretty text-ink/60">
+          กิจกรรมอาจอยู่นอกช่วงข้อมูลสด ใช้ Threshold รุ่นเก่า หรือยังต้องจับคู่ session ให้ถูกก่อน ระบบจึงไม่อ้างว่าไฟล์นี้เปลี่ยนตาราง
+        </p>
+      </section>
+    );
+  }
+
+  return (
+    <section aria-labelledby="plan-impact-heading" className="border border-ink bg-moss p-5 text-sheet sm:p-6">
+      <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start">
+        <div>
+          <p className="font-display text-xs font-semibold uppercase text-sheet/60">Plan impact · evidence accepted</p>
+          <h3 id="plan-impact-heading" className="mt-1 font-display text-xl font-semibold text-balance">
+            {changes.length > 0
+              ? `ข้อมูลชุดล่าสุดเสนอปรับ ${changes.length} session`
+              : "กิจกรรมนี้เข้าโมเดลแล้ว และแผนยังเดิม"}
+          </h3>
+          <p className="mt-2 text-sm leading-6 text-pretty text-sheet/75">
+            ระบบรวมไฟล์นี้กับ Morning Readiness และ post-run check-in ก่อนตัดสินใจ ไม่เปลี่ยนตารางเงียบ ๆ
+          </p>
+        </div>
+        <span className="w-fit border border-sheet/30 px-3 py-2 text-xs tabular-nums">
+          Confidence {proposal?.confidence ?? 0}%
+        </span>
+      </div>
+
+      {changes.length > 0 ? (
+        <ul className="mt-5 grid gap-px bg-sheet/25">
+          {changes.map((change) => (
+            <li key={change.sessionId} className="grid gap-2 bg-ink/25 p-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
+              <div>
+                <p className="text-sm font-semibold">{formatSessionDate(change.plannedFor)} · {change.title}</p>
+                <p className="mt-1 text-xs text-sheet/65">
+                  {formatPlanPrescription(change.before)} → {formatPlanPrescription(change.after)}
+                </p>
+              </div>
+              <span className="w-fit border border-sheet/25 px-2 py-1 text-xs uppercase">{change.decision}</span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="mt-5 border-l-4 border-coral bg-sheet px-4 py-3 text-sm text-ink">
+          {proposal?.missingInputs[0] ?? "ยังไม่มีหลักฐานซ้ำมากพอให้เพิ่มโหลดอย่างปลอดภัย"}
+        </p>
+      )}
+
+      {onOpenPlan && (
+        <button
+          type="button"
+          onClick={onOpenPlan}
+          className={cn(secondaryButtonClass, "mt-5 border-sheet bg-transparent text-sheet hover:bg-sheet hover:text-ink")}
+        >
+          <CalendarCheck aria-hidden="true" className="size-5" />
+          เปิดแผนเพื่อดูเหตุผลและตัดสินใจ
+        </button>
+      )}
+    </section>
+  );
+}
+
 function DuplicateNotice() {
   return (
     <section aria-labelledby="duplicate-activity-heading" className="border border-ink bg-fog/60 p-5 sm:p-6">
@@ -830,6 +924,8 @@ function ActivityDetail({
   onRetry,
   onConfirmSession,
   onUnlinkSession,
+  adaptiveProposal,
+  onOpenPlan,
 }: {
   activity: ActivityRecord;
   status: ActivityProcessingStatus;
@@ -842,6 +938,8 @@ function ActivityDetail({
   onRetry: () => void;
   onConfirmSession: () => void;
   onUnlinkSession: () => void;
+  adaptiveProposal?: AdaptivePlanProposal | null;
+  onOpenPlan?: () => void;
 }) {
   const startedAt = activity.summary?.startTime;
   const statusInfo = statusPresentation[status];
@@ -898,6 +996,11 @@ function ActivityDetail({
                   onUnlink={onUnlinkSession}
                 />
                 <FeedbackPanel feedback={activity.feedback} />
+                <PlanImpactPanel
+                  activity={activity}
+                  proposal={adaptiveProposal}
+                  onOpenPlan={onOpenPlan}
+                />
               </>
             )}
             <LapBreakdown laps={activity.summary.laps} />
@@ -927,7 +1030,9 @@ export function ActivityCenter({
   loading = false,
   error = "",
   cloudEnabled = true,
+  adaptiveProposal,
   onSelectActivity,
+  onOpenPlan,
   onUpload,
   onProcess,
   onLinkSession,
@@ -1079,6 +1184,8 @@ export function ActivityCenter({
                   return next;
                 });
               })}
+              adaptiveProposal={adaptiveProposal}
+              onOpenPlan={onOpenPlan}
             />
           </div>
         ) : (

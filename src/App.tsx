@@ -313,12 +313,13 @@ function isSessionCompatibleWithActivity(session: Session, activity: ActivityRec
     return false;
   }
 
+  const plannedKind = session.adaptation?.decision === "deintensify" ? "easy" : session.kind;
   const activityType = `${activity.summary.sport} ${activity.summary.subSport ?? ""}`.toLowerCase();
   if (activityType.includes("run")) {
-    return ["easy", "quality", "long", "race"].includes(session.kind);
+    return ["easy", "quality", "long", "race"].includes(plannedKind);
   }
   if (activityType.includes("training") || activityType.includes("cardio") || activityType.includes("fitness")) {
-    return session.kind === "hyrox";
+    return plannedKind === "hyrox";
   }
   return false;
 }
@@ -326,6 +327,7 @@ function isSessionCompatibleWithActivity(session: Session, activity: ActivityRec
 function getActivityMatchConfidence(session: Session, activity: ActivityRecord) {
   if (!activity.summary) return 0;
   const summary = activity.summary;
+  const plannedKind = session.adaptation?.decision === "deintensify" ? "easy" : session.kind;
   const plannedMinutes = session.prescription.durationRangeMinutes
     ? (session.prescription.durationRangeMinutes[0] + session.prescription.durationRangeMinutes[1]) / 2
     : session.prescription.durationMinutes;
@@ -341,20 +343,20 @@ function getActivityMatchConfidence(session: Session, activity: ActivityRecord) 
   const heartRateCoverage = summary.durationSeconds > 0
     ? summary.analysis.recordedHeartRateSeconds / summary.durationSeconds
     : 0;
-  if (session.kind === "easy" || session.kind === "long") {
+  if (plannedKind === "easy" || plannedKind === "long") {
     if (
       heartRateCoverage >= 0.6
       && (summary.analysis.easyHeartRatePercent ?? 0) >= 60
       && (summary.analysis.aboveEasyHeartRatePercent ?? 100) <= 20
     ) confidence += 14;
-  } else if (session.kind === "quality") {
+  } else if (plannedKind === "quality") {
     if (
       heartRateCoverage >= 0.6
       && (summary.analysis.aboveEasyHeartRatePercent ?? 0) >= 20
     ) confidence += 12;
-  } else if (session.kind === "hyrox") {
+  } else if (plannedKind === "hyrox") {
     confidence += durationRatio !== null && durationRatio >= 0.65 && durationRatio <= 1.4 ? 14 : 6;
-  } else if (session.kind === "race") {
+  } else if (plannedKind === "race") {
     confidence += 10;
   }
 
@@ -386,10 +388,11 @@ function attachActivityInsights(
     const matchConfidence = suggestion ? getActivityMatchConfidence(suggestion, activity) : null;
     const effectiveSessionId = activity.linkedSessionId
       ?? (matchConfidence !== null && matchConfidence >= 95 ? suggestion?.id ?? null : null);
-    const feedback = getActivityFeedback(
-      activity.summary,
-      sessionKindFromId(effectiveSessionId),
-    );
+    const matchedSession = sessions.find((session) => session.id === effectiveSessionId);
+    const feedbackKind = matchedSession?.adaptation?.decision === "deintensify"
+      ? "easy"
+      : matchedSession?.kind ?? sessionKindFromId(effectiveSessionId);
+    const feedback = getActivityFeedback(activity.summary, feedbackKind);
 
     return {
       ...activity,
@@ -439,9 +442,14 @@ function getLocalCoachFeedback(
   preference: CoachPreferenceModel,
   morningReadiness: DailyReadiness | null,
   activities: readonly ActivityRecord[],
+  today: IsoDate,
 ) {
   const ordered = Object.values(checkIns)
     .filter((checkIn) => checkIn.workoutKind !== "rest")
+    .filter((checkIn) => {
+      const age = differenceInIsoDateDays(checkIn.plannedFor, today);
+      return age >= 0 && age <= 14;
+    })
     .sort((left, right) => {
       const leftTime = left.completedAt || `${left.plannedFor}T00:00:00.000Z`;
       const rightTime = right.completedAt || `${right.plannedFor}T00:00:00.000Z`;
@@ -630,33 +638,25 @@ function App() {
     easyHrLow: targets.easyHrLow,
     easyHrHigh: targets.easyHrHigh,
   }), [currentWeekStart, hyroxDay, targets.easyHrHigh, targets.easyHrLow]);
-  const activities = useMemo(
+  const proposalActivities = useMemo(
     () => attachActivityInsights(uploads as ActivityRecord[], baseSessions, metrics),
     [baseSessions, metrics, uploads],
   );
-  const decisionActivities = useMemo(
-    () => activities.filter(
-      (activity) =>
-        !cloud.processingActivityIds.includes(activity.id)
-        && activityUsesCurrentThresholds(activity, metrics),
-    ),
-    [activities, cloud.processingActivityIds, metrics],
-  );
   const adaptiveProposal = useMemo(() => buildAdaptivePlanProposal({
     sessions: baseSessions,
-    activities,
+    activities: proposalActivities,
     checkIns,
     readinessHistory: cloud.readinessHistory,
     metrics,
     today,
     lockedSessionIds: cloud.lockedSessionIds,
   }), [
-    activities,
     baseSessions,
     checkIns,
     cloud.lockedSessionIds,
     cloud.readinessHistory,
     metrics,
+    proposalActivities,
     today,
   ]);
   const adaptiveDecision = useMemo(
@@ -706,6 +706,18 @@ function App() {
     () => applyAdaptivePlan(baseSessions, acceptedProposal),
     [acceptedProposal, baseSessions],
   );
+  const activities = useMemo(
+    () => attachActivityInsights(uploads as ActivityRecord[], sessions, metrics),
+    [metrics, sessions, uploads],
+  );
+  const decisionActivities = useMemo(
+    () => activities.filter(
+      (activity) =>
+        !cloud.processingActivityIds.includes(activity.id)
+        && activityUsesCurrentThresholds(activity, metrics),
+    ),
+    [activities, cloud.processingActivityIds, metrics],
+  );
   const activityPlannedSessions = useMemo<ActivityPlannedSession[]>(
     () => sessions.map(({ id, plannedFor, title, kind, detail }) => ({
       id,
@@ -744,12 +756,17 @@ function App() {
   const completedRuns = useMemo(
     () => sessions
       .filter((session) => ["easy", "long", "quality", "race"].includes(session.kind))
+      .filter((session) => session.prescription.execution === "scheduled")
       .filter((session) => completedSessionIds.has(session.id))
       .length,
     [completedSessionIds, sessions],
   );
   const weeklyRunGoal = useMemo(
-    () => sessions.filter((session) => ["easy", "long", "quality", "race"].includes(session.kind)).length,
+    () => sessions.filter(
+      (session) =>
+        ["easy", "long", "quality", "race"].includes(session.kind)
+        && session.prescription.execution === "scheduled",
+    ).length,
     [sessions],
   );
 
@@ -774,6 +791,7 @@ function App() {
         confidence: activity.matchConfidence,
         reason: "วันที่ ชนิดกิจกรรม เวลา และ effort ตรงกับ prescription เดียวในตาราง",
       }).catch((error) => {
+        autoLinkAttemptedRef.current.delete(activity.id);
         reportSaveError(error);
       });
     });
@@ -849,7 +867,7 @@ function App() {
         {view === "today" && <TodayView today={today} todaySession={todaySession} phaseWeekLabel={phaseWeekLabel} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} completedRuns={completedRuns} weeklyRunGoal={weeklyRunGoal} completedSessionIds={completedSessionIds} activityActualsBySession={activityActualsBySession} activities={decisionActivities} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} coachRatings={coachRatings} onSaveCoachRating={cloud.saveCoachRating} morningReadiness={todayReadiness} adaptiveProposal={reviewProposal} adaptiveDecision={reviewDecision} onNavigate={handleNavigate} />}
         {view === "readiness" && <MorningReadinessView cloudEnabled={cloud.configured} latest={cloud.readinessHistory[0] || null} history={cloud.readinessHistory} loading={cloud.syncState === "loading"} onUpload={cloud.uploadReadinessScreenshot} onCreateManualDraft={emptyReadinessDraft} onConfirm={cloud.confirmReadiness} />}
         {view === "plan" && <PlanView today={today} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} checkIns={checkIns} completedSessionIds={completedSessionIds} activityActualsBySession={activityActualsBySession} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} morningReadiness={todayReadiness} adaptiveProposal={reviewProposal} adaptiveDecision={reviewDecision} lockedSessionIds={new Set(cloud.lockedSessionIds)} onAdaptiveDecision={(status) => handleAdaptiveDecision(reviewProposal, status)} onToggleSessionLock={(sessionId, locked) => void cloud.setSessionLocked(sessionId, locked).catch(reportSaveError)} />}
-        {view === "upload" && <ActivityCenter activities={activities} plannedSessions={activityPlannedSessions} processingIds={cloud.processingActivityIds} loading={cloud.syncState === "loading"} error={cloud.cloudError} cloudEnabled={cloud.configured} onUpload={cloud.uploadActivityFiles} onProcess={cloud.processActivity} onLinkSession={cloud.linkActivityToSession} onRetry={cloud.retryActivity} />}
+        {view === "upload" && <ActivityCenter activities={activities} plannedSessions={activityPlannedSessions} processingIds={cloud.processingActivityIds} loading={cloud.syncState === "loading"} error={cloud.cloudError} cloudEnabled={cloud.configured} adaptiveProposal={reviewProposal} onOpenPlan={() => handleNavigate("plan")} onUpload={cloud.uploadActivityFiles} onProcess={cloud.processActivity} onLinkSession={cloud.linkActivityToSession} onRetry={cloud.retryActivity} />}
         {view === "profile" && <ProfileView today={today} metrics={metrics} onSaveThreshold={cloud.saveThreshold} onSaveBenchmark={cloud.saveBenchmark} targets={targets} onSignOut={cloud.session ? () => void cloud.signOut().catch(reportSaveError) : undefined} />}
       </main>
 
@@ -1325,7 +1343,7 @@ function TodayView({
   onNavigate: (view: View) => void;
 }) {
   const preferenceModel = useMemo(() => getCoachPreferenceModel(coachRatings), [coachRatings]);
-  const coachFeedback = getLocalCoachFeedback(checkIns, preferenceModel, morningReadiness, activities);
+  const coachFeedback = getLocalCoachFeedback(checkIns, preferenceModel, morningReadiness, activities, today);
   const currentRating = coachRatings.find((event) => event.recommendationId === coachFeedback.recommendationId)?.rating;
   const guidance = getTodayGuidance(todaySession, targets);
 
@@ -1479,7 +1497,7 @@ function TodayView({
               </div>
               <p className="mt-2 text-xs text-sheet/40" aria-live="polite">{currentRating ? "บันทึกแล้ว · กดซ้ำเพื่อยกเลิกหรือเลือกใหม่" : "Feedback จะปรับเฉพาะ preference ไม่ข้าม Safety Rules"}</p>
             </div>
-            <p className="mt-5 text-sm text-sheet/60">เก็บข้อมูลแล้ว {completedRuns}/{weeklyRunGoal} runs</p>
+            <p className="mt-5 text-sm text-sheet/60">งานวิ่งหลักสำเร็จ {completedRuns}/{weeklyRunGoal} ครั้ง</p>
             <div
               className="mt-3 h-1.5 bg-sheet/20"
               role="progressbar"
@@ -2017,7 +2035,16 @@ function PlanView({
   const races = getRaceCountdowns(calendarNow);
   const weekLabel = formatThaiWeekRange(today, { includeYear: false });
   const activePhaseTitle = phases.find((phase) => phase.status === "active")?.title ?? null;
-  const plannedRunCount = sessions.filter((session) => ["easy", "long", "quality", "race"].includes(session.kind)).length;
+  const plannedRunCount = sessions.filter(
+    (session) =>
+      ["easy", "long", "quality", "race"].includes(session.kind)
+      && session.prescription.execution === "scheduled",
+  ).length;
+  const optionalRunCount = sessions.filter(
+    (session) =>
+      ["easy", "long", "quality"].includes(session.kind)
+      && session.prescription.execution === "optional",
+  ).length;
   const plannedHyroxCount = sessions.filter((session) => session.kind === "hyrox").length;
 
   return (
@@ -2069,7 +2096,12 @@ function PlanView({
         <div className="mt-10">
           <div className="flex items-end justify-between gap-4">
             <div><p className="font-display text-xs font-semibold uppercase tabular-nums text-ink/45">{weekLabel}</p><h3 className="mt-1 font-display text-2xl font-semibold">สัปดาห์นี้</h3></div>
-            <p className="text-sm tabular-nums text-ink/55">วิ่ง {plannedRunCount} ครั้ง · {plannedHyroxCount ? `HYROX ${plannedHyroxCount} ครั้ง` : "พัก HYROX"}</p>
+            <p className="text-sm tabular-nums text-ink/55">
+              วิ่งหลัก {plannedRunCount} ครั้ง
+              {optionalRunCount ? ` · Recovery optional ${optionalRunCount} ครั้ง` : ""}
+              {" · "}
+              {plannedHyroxCount ? `HYROX ${plannedHyroxCount} ครั้ง` : "พัก HYROX"}
+            </p>
           </div>
           <AdaptivePlanReview
             proposal={adaptiveProposal}

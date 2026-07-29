@@ -1,8 +1,25 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { addIsoDateDays } from "../src/lib/training-calendar.ts";
-import { buildWeekSessions, getTodaySession } from "../src/lib/training-plan.ts";
+import { addIsoDateDays, type IsoDate } from "../src/lib/training-calendar.ts";
+import {
+  buildWeekSessions,
+  getTodaySession,
+  type PlannedSession,
+} from "../src/lib/training-plan.ts";
+
+function sessionOn(sessions: readonly PlannedSession[], date: string): PlannedSession {
+  const session = sessions.find((item) => item.plannedFor === date);
+  assert.ok(session, `expected a session on ${date}`);
+  return session;
+}
+
+function requiredRuns(sessions: readonly PlannedSession[]): PlannedSession[] {
+  return sessions.filter(
+    (session) => ["easy", "quality", "long"].includes(session.kind)
+      && session.prescription.execution === "scheduled",
+  );
+}
 
 describe("weekly training plan", () => {
   it("selects Wednesday 22 July from the Bangkok calendar day", () => {
@@ -72,5 +89,178 @@ describe("weekly training plan", () => {
   it("does not invent workouts outside the plan dates", () => {
     const postRaceWeek = buildWeekSessions({ weekStart: "2026-12-21", hyroxDay: "sat" });
     assert.equal(postRaceWeek.every((session) => session.kind === "rest"), true);
+  });
+
+  it("keeps three required runs and makes Wednesday recovery optional", () => {
+    const sessions = buildWeekSessions({
+      weekStart: "2026-09-14",
+      hyroxDay: "sat",
+      easyHrLow: 156,
+      easyHrHigh: 168,
+    });
+
+    assert.deepEqual(
+      requiredRuns(sessions).map(({ plannedFor, kind }) => ({ plannedFor, kind })),
+      [
+        { plannedFor: "2026-09-15", kind: "quality" },
+        { plannedFor: "2026-09-18", kind: "easy" },
+        { plannedFor: "2026-09-20", kind: "long" },
+      ],
+    );
+    assert.equal(sessionOn(sessions, "2026-09-16").prescription.execution, "optional");
+    assert.equal(sessionOn(sessions, "2026-09-19").kind, "hyrox");
+    assert.deepEqual(sessionOn(sessions, "2026-09-18").prescription.heartRateRange, [156, 168]);
+    assert.deepEqual(sessionOn(sessions, "2026-09-20").prescription.heartRateRange, [156, 168]);
+  });
+
+  it("preserves the three-run load and never places quality on Friday before Saturday HYROX", () => {
+    const raceWeeks = new Set(["2026-10-19", "2026-11-23", "2026-12-14"]);
+    let weekStart: IsoDate = "2026-07-20";
+
+    for (let week = 0; week < 22; week += 1) {
+      const sessions = buildWeekSessions({ weekStart, hyroxDay: "sat" });
+      if (!raceWeeks.has(weekStart)) {
+        assert.equal(requiredRuns(sessions).length, 3, `required run count in ${weekStart}`);
+        assert.equal(sessions[2].prescription.execution, "optional", `Wednesday in ${weekStart}`);
+        assert.notEqual(sessions[4].kind, "quality", `Friday quality in ${weekStart}`);
+        assert.ok(
+          sessions.filter((session) => session.kind === "quality").length <= 1,
+          `more than one quality day in ${weekStart}`,
+        );
+      }
+      weekStart = addIsoDateDays(weekStart, 7);
+    }
+  });
+
+  it("rotates real RLRF speed and tempo work while building then cutting back the long run", () => {
+    const starts = [
+      "2026-09-14",
+      "2026-09-21",
+      "2026-09-28",
+      "2026-10-05",
+      "2026-10-12",
+    ] as const;
+    const weeks = starts.map((weekStart) => buildWeekSessions({ weekStart, hyroxDay: "sat" }));
+
+    assert.deepEqual(
+      weeks.map((sessions) => sessions[1].title),
+      [
+        "Speed · 6 × 2 นาที",
+        "Tempo · 3 × 8 นาที",
+        "Speed · 5 × 3 นาที",
+        "Cutback fartlek · 8 × 1 นาที",
+        "Tempo · 2 × 15 นาที",
+      ],
+    );
+    assert.equal(weeks.every((sessions) => sessions[1].kind === "quality"), true);
+    assert.equal(weeks.every((sessions) => /วอร์ม/.test(sessions[1].detail)), true);
+    assert.deepEqual(
+      weeks.map((sessions) => sessions[6].prescription.durationMinutes),
+      [75, 80, 85, 70, 90],
+    );
+  });
+
+  it("uses aerobic base to progress long-run durability without adding a second hard day", () => {
+    const starts = [
+      "2026-08-17",
+      "2026-08-24",
+      "2026-08-31",
+      "2026-09-07",
+    ] as const;
+    const weeks = starts.map((weekStart) => buildWeekSessions({ weekStart, hyroxDay: "sat" }));
+
+    assert.deepEqual(
+      weeks.map((sessions) => sessions[6].prescription.durationMinutes),
+      [60, 70, 80, 65],
+    );
+    assert.equal(weeks.every((sessions) => sessions[1].kind === "easy"), true);
+    assert.equal(weeks.every((sessions) => sessions[1].detail.includes("strides")), true);
+    assert.equal(
+      weeks.every((sessions) => sessions.filter((session) => session.kind === "quality").length === 0),
+      true,
+    );
+  });
+
+  it("adds half-marathon-specific quality blocks and peaks the long run before absorbing", () => {
+    const starts = [
+      "2026-10-26",
+      "2026-11-02",
+      "2026-11-09",
+      "2026-11-16",
+    ] as const;
+    const weeks = starts.map((weekStart) => buildWeekSessions({ weekStart, hyroxDay: "sat" }));
+
+    assert.deepEqual(
+      weeks.map((sessions) => sessions[1].title),
+      [
+        "HM effort · 3 × 10 นาที",
+        "Cruise intervals · 4 × 8 นาที",
+        "HM effort · 2 × 20 นาที",
+        "Dress-rehearsal tempo · 3 × 8 นาที",
+      ],
+    );
+    assert.deepEqual(
+      weeks.map((sessions) => sessions[6].prescription.durationMinutes),
+      [90, 100, 110, 95],
+    );
+    assert.equal(weeks.every((sessions) => sessions[4].kind === "easy"), true);
+    assert.equal(weeks.every((sessions) => sessions[6].detail.includes("เจล")), true);
+    assert.equal(weeks.every((sessions) => sessions[5].prescription.rpeRange?.[1] === 8), true);
+  });
+
+  it("moves the long run with HYROX and keeps the adjacent Friday aerobic", () => {
+    const saturdayHyrox = buildWeekSessions({
+      weekStart: "2026-11-02",
+      hyroxDay: "sat",
+    });
+    const sundayHyrox = buildWeekSessions({
+      weekStart: "2026-11-02",
+      hyroxDay: "sun",
+    });
+
+    assert.deepEqual(
+      [saturdayHyrox[5].kind, saturdayHyrox[6].kind],
+      ["hyrox", "long"],
+    );
+    assert.deepEqual(
+      [sundayHyrox[5].kind, sundayHyrox[6].kind],
+      ["long", "hyrox"],
+    );
+    assert.deepEqual(saturdayHyrox[6].prescription.durationRangeMinutes, [90, 100]);
+    assert.deepEqual(sundayHyrox[5].prescription.durationRangeMinutes, [95, 100]);
+    assert.equal(saturdayHyrox[4].kind, "easy");
+    assert.equal(sundayHyrox[4].kind, "easy");
+    assert.match(sundayHyrox[6].detail, /ไม่ไล่ session max/);
+  });
+
+  it("tapers around both rehearsal and A-race weekends instead of carrying normal load", () => {
+    const benchmark = buildWeekSessions({ weekStart: "2026-10-19", hyroxDay: "sat" });
+    const raceB = buildWeekSessions({ weekStart: "2026-11-23", hyroxDay: "sat" });
+    const raceA = buildWeekSessions({ weekStart: "2026-12-14", hyroxDay: "sat" });
+
+    assert.equal(benchmark[1].title, "10K tune-up · 6 × 1 นาที");
+    assert.equal(benchmark[1].prescription.durationMinutes, 38);
+    assert.equal(benchmark[4].prescription.durationMinutes, 25);
+    assert.equal(benchmark[6].kind, "race");
+
+    assert.equal(raceB[1].title, "HM activation · 3 × 5 นาที");
+    assert.equal(raceB[4].kind, "rest");
+    assert.equal(raceB[5].kind, "race");
+    assert.equal(raceB.some((session) => session.kind === "hyrox"), false);
+
+    assert.equal(raceA[1].title, "Race activation · 3 × 3 นาที");
+    assert.equal(raceA[4].prescription.durationMinutes, 22);
+    assert.equal(raceA[6].kind, "race");
+    assert.equal(raceA.some((session) => session.kind === "hyrox"), false);
+  });
+
+  it("uses a controlled recovery week after Race B and a reduced HYROX cap", () => {
+    const sessions = buildWeekSessions({ weekStart: "2026-11-30", hyroxDay: "sat" });
+
+    assert.equal(sessions[1].title, "Post-race recovery");
+    assert.equal(sessions[1].prescription.durationMinutes, 25);
+    assert.equal(sessions[6].prescription.durationMinutes, 45);
+    assert.deepEqual(sessions[5].prescription.rpeRange, [5, 7]);
+    assert.match(sessions[5].detail, /controlled/);
   });
 });
