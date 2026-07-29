@@ -10,7 +10,6 @@ import {
   Clock3,
   Database,
   Dumbbell,
-  FileUp,
   Flag,
   Footprints,
   Gauge,
@@ -21,15 +20,16 @@ import {
   Plus,
   Sparkles,
   Sunrise,
-  Upload,
   UserRound,
   X,
   Zap,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
+import { ActivityCenter } from "./components/ActivityCenter";
 import { getReadinessSuggestion, MorningReadinessView } from "./components/MorningReadinessView";
 import { useTrainingCloud } from "./hooks/useTrainingCloud";
+import { getActivityFeedback } from "./lib/activity-feedback";
 import {
   differenceInIsoDateDays,
   formatThaiDate,
@@ -48,13 +48,14 @@ import {
 import { buildWeekSessions, getTodaySession, type PlannedSession } from "./lib/training-plan";
 import { cn } from "./lib/utils";
 import { emptyReadinessDraft, type DailyReadiness } from "./types/readiness";
+import type { ActivityPlannedSession, ActivityRecord } from "./types/activity";
 import type {
   AthleteMetrics,
   CheckIn,
   CoachRating,
   CoachRatingEvent,
   HyroxDay,
-  UploadRecord,
+  WorkoutKind,
 } from "./types/training";
 
 type View = "today" | "readiness" | "plan" | "upload" | "profile";
@@ -98,7 +99,7 @@ const navItems = [
   { id: "today" as const, label: "วันนี้", icon: LayoutDashboard },
   { id: "readiness" as const, label: "เช็กเช้า", icon: Sunrise },
   { id: "plan" as const, label: "ตาราง", icon: CalendarDays },
-  { id: "upload" as const, label: "อัปโหลด", icon: Upload },
+  { id: "upload" as const, label: "กิจกรรม", icon: Activity },
   { id: "profile" as const, label: "โปรไฟล์", icon: UserRound },
 ];
 
@@ -275,10 +276,101 @@ function morningCoachFeedback(readiness: DailyReadiness, preferenceNote: string)
   };
 }
 
+function sessionKindFromId(sessionId: string | null | undefined): WorkoutKind | null {
+  const kind = sessionId?.split(":").at(-1);
+  return kind && ["rest", "easy", "quality", "hyrox", "long", "race"].includes(kind)
+    ? kind as WorkoutKind
+    : null;
+}
+
+function isDuplicateActivity(activity: ActivityRecord) {
+  return Boolean(
+    (activity as ActivityRecord & { duplicateOfFileId?: string | null }).duplicateOfFileId,
+  );
+}
+
+function isSessionCompatibleWithActivity(session: Session, activity: ActivityRecord) {
+  if (!activity.summary || session.plannedFor !== activity.summary.activityDate || session.kind === "rest") {
+    return false;
+  }
+
+  const activityType = `${activity.summary.sport} ${activity.summary.subSport ?? ""}`.toLowerCase();
+  if (activityType.includes("run")) {
+    return ["easy", "quality", "long", "race"].includes(session.kind);
+  }
+  if (activityType.includes("training") || activityType.includes("cardio") || activityType.includes("fitness")) {
+    return session.kind === "hyrox";
+  }
+  return false;
+}
+
+function attachActivityInsights(
+  uploads: readonly ActivityRecord[],
+  sessions: readonly Session[],
+): ActivityRecord[] {
+  return uploads.map((activity) => {
+    if (activity.status !== "ready" || !activity.summary || isDuplicateActivity(activity)) {
+      return activity;
+    }
+
+    const candidates = activity.linkedSessionId
+      ? []
+      : sessions.filter((session) => isSessionCompatibleWithActivity(session, activity));
+    const suggestion = candidates.length === 1 ? candidates[0] : null;
+    const effectiveSessionId = activity.linkedSessionId ?? suggestion?.id ?? null;
+    const feedback = getActivityFeedback(
+      activity.summary,
+      sessionKindFromId(effectiveSessionId),
+    );
+
+    return {
+      ...activity,
+      feedback,
+      suggestedSessionId: suggestion?.id ?? null,
+      matchConfidence: suggestion ? 96 : null,
+    };
+  });
+}
+
+type ActivityActuals = {
+  minutes: string;
+  distanceKm: string;
+};
+
+function getActivityActualsBySession(activities: readonly ActivityRecord[]) {
+  const totals = new Map<string, { seconds: number; distanceMeters: number }>();
+
+  activities.forEach((activity) => {
+    if (
+      activity.status !== "ready"
+      || !activity.summary
+      || !activity.linkedSessionId
+      || isDuplicateActivity(activity)
+    ) {
+      return;
+    }
+    const current = totals.get(activity.linkedSessionId) ?? { seconds: 0, distanceMeters: 0 };
+    current.seconds += activity.summary.movingSeconds ?? activity.summary.durationSeconds;
+    current.distanceMeters += activity.summary.distanceMeters;
+    totals.set(activity.linkedSessionId, current);
+  });
+
+  return new Map(
+    [...totals].map(([sessionId, total]) => [
+      sessionId,
+      {
+        minutes: String(Math.max(1, Math.round(total.seconds / 60))),
+        distanceKm: (total.distanceMeters / 1000).toFixed(2),
+      },
+    ]),
+  );
+}
+
 function getLocalCoachFeedback(
   checkIns: Record<string, CheckIn>,
   preference: CoachPreferenceModel,
   morningReadiness: DailyReadiness | null,
+  activities: readonly ActivityRecord[],
 ) {
   const ordered = Object.values(checkIns)
     .filter((checkIn) => checkIn.workoutKind !== "rest")
@@ -288,34 +380,30 @@ function getLocalCoachFeedback(
       return leftTime.localeCompare(rightTime);
     });
   const latest = ordered[ordered.length - 1];
+  const analyzedActivities = activities
+    .filter((activity) => activity.status === "ready" && activity.summary && !isDuplicateActivity(activity))
+    .sort((left, right) => left.summary!.startTime.localeCompare(right.summary!.startTime));
+  const latestActivity = analyzedActivities.at(-1);
+  const latestActivityFeedback = latestActivity?.feedback
+    ?? (latestActivity?.summary
+      ? getActivityFeedback(
+        latestActivity.summary,
+        sessionKindFromId(latestActivity.linkedSessionId ?? latestActivity.suggestedSessionId),
+      )
+      : null);
   const recommendationId = latest?.completedAt
     ? `coach:${latest.sessionId}:${latest.completedAt}`
     : latest
       ? `coach:${latest.sessionId}:draft`
       : "coach:initial:v1";
   const learnedConfidence = Math.min(18, preference.feedbackCount * 3);
-  const dataConfidence = Math.min(18, ordered.length * 5);
+  const dataConfidence = Math.min(18, ordered.length * 5 + analyzedActivities.length * 2);
   const preferenceNote = preference.feedbackCount
-    ? `${preference.feedbackCount} feedback · ${preference.label}`
-    : "ยังไม่มี preference feedback";
+      ? `${preference.feedbackCount} feedback · ${preference.label}`
+      : "ยังไม่มี preference feedback";
   const morningSuggestion = morningReadiness ? getReadinessSuggestion(morningReadiness) : null;
-
-  if (ordered.length === 0) {
-    if (morningReadiness) return morningCoachFeedback(morningReadiness, preferenceNote);
-    return {
-      recommendationId,
-      title: "รอ baseline ครั้งแรก",
-      body: "หลังวิ่งให้ใส่เวลา ระยะ RPE การนอน และอาการล้า ระบบจะเริ่มปรับงานครั้งถัดไปโดยไม่ต้องใช้ API",
-      action: "เป้าหมายแรก: Easy run 30 นาที",
-      pace: "ยังไม่กำหนดเพซ",
-      confidence: 42 + learnedConfidence,
-      preferenceNote,
-      safetyLock: false,
-    };
-  }
-
-  const sleep = Number(latest.sleep || 0);
-  const paceSamples = ordered
+  const sleep = Number(latest?.sleep || 0);
+  const subjectivePaceSamples = ordered
     .filter((entry) => entry.workoutKind === "easy" || entry.workoutKind === "long")
     .map((entry) => {
       const minutes = Number(entry.actualMinutes || 0);
@@ -323,13 +411,22 @@ function getLocalCoachFeedback(
       return minutes > 0 && distance > 0 && entry.rpe <= 5 && !entry.pain ? (minutes * 60) / distance : null;
     })
     .filter((pace): pace is number => pace !== null && Number.isFinite(pace));
+  const objectivePaceSamples = analyzedActivities
+    .filter((activity) => {
+      const kind = sessionKindFromId(activity.linkedSessionId ?? activity.suggestedSessionId);
+      return (kind === "easy" || kind === "long")
+        && activity.feedback?.level === "on_target";
+    })
+    .map((activity) => activity.summary?.averagePaceSecondsPerKm ?? null)
+    .filter((pace): pace is number => pace !== null && Number.isFinite(pace) && pace > 0);
+  const paceSamples = [...subjectivePaceSamples, ...objectivePaceSamples];
   const sortedPaces = [...paceSamples].sort((a, b) => a - b);
   const observedPace = sortedPaces.length ? sortedPaces[Math.floor(sortedPaces.length / 2)] : null;
   const pace = observedPace
-    ? `Easy pace ที่สังเกตได้ ${formatPace(observedPace)}/กม. (${paceSamples.length}/3 samples)`
+    ? `Easy pace ที่สังเกตได้ ${formatPace(observedPace)}/กม. (${paceSamples.length} samples)`
     : "ใส่เวลาและระยะเพื่อเรียนรู้เพซจริง";
 
-  if (latest.pain) {
+  if (latest?.pain) {
     return {
       recommendationId,
       title: "พักการเพิ่มโหลด",
@@ -346,7 +443,7 @@ function getLocalCoachFeedback(
     return morningCoachFeedback(morningReadiness, preferenceNote);
   }
 
-  if (latest.rpe >= 7 || latest.soreness >= 3 || (sleep > 0 && sleep < 6)) {
+  if (latest && (latest.rpe >= 7 || latest.soreness >= 3 || (sleep > 0 && sleep < 6))) {
     const reduction = Math.round(clamp(20 - preference.intensityBias * 40, 15, 25));
     return {
       recommendationId,
@@ -362,6 +459,61 @@ function getLocalCoachFeedback(
 
   if (morningReadiness && morningSuggestion?.level !== "go") {
     return morningCoachFeedback(morningReadiness, preferenceNote);
+  }
+
+  const latestSubjectiveTime = latest
+    ? Date.parse(latest.completedAt || `${latest.plannedFor}T23:59:59+07:00`)
+    : Number.NEGATIVE_INFINITY;
+  const latestObjectiveTime = latestActivity?.summary
+    ? Date.parse(latestActivity.summary.startTime)
+    : Number.NEGATIVE_INFINITY;
+  const latestActivityAgeMs = Date.now() - latestObjectiveTime;
+  const latestActivityIsFresh = latestActivityAgeMs >= -12 * 60 * 60 * 1000
+    && latestActivityAgeMs <= 4 * 24 * 60 * 60 * 1000;
+  const latestActivityMatchesCheckIn = Boolean(
+    latest && latestActivity?.linkedSessionId === latest.sessionId,
+  );
+  if (
+    latestActivity
+    && latestActivityFeedback
+    && latestActivityIsFresh
+    && (latestObjectiveTime >= latestSubjectiveTime || latestActivityMatchesCheckIn)
+  ) {
+    return {
+      recommendationId: `activity:${latestActivity.id}:${latestActivity.processedAt ?? latestActivity.summary!.startTime}`,
+      title: latestActivityFeedback.title,
+      body: latestActivityFeedback.body,
+      action: latestActivityFeedback.action,
+      pace,
+      confidence: latestActivityFeedback.confidence,
+      preferenceNote: `Activity analysis · ${latestActivityFeedback.label} · ${preferenceNote}`,
+      safetyLock: false,
+    };
+  }
+
+  if (ordered.length === 0) {
+    if (analyzedActivities.length > 0) {
+      return {
+        recommendationId: `coach:objective-baseline:${latestActivity?.id ?? analyzedActivities.length}`,
+        title: "มี Objective baseline แล้ว",
+        body: `อ่านกิจกรรมสำเร็จ ${analyzedActivities.length} ครั้ง ระบบใช้ pace, HR และ load ได้แล้ว แต่ยังต้องมี RPE/pain เพื่อรู้ว่าร่างกายรับงานอย่างไร`,
+        action: "กรอก post-session check-in หลังการซ้อมครั้งถัดไป",
+        pace,
+        confidence: Math.min(78, 54 + dataConfidence + learnedConfidence),
+        preferenceNote: `Activity data ${analyzedActivities.length} ครั้ง · ${preferenceNote}`,
+        safetyLock: false,
+      };
+    }
+    return {
+      recommendationId,
+      title: "รอ baseline ครั้งแรก",
+      body: "หลังวิ่งให้ใส่เวลา ระยะ RPE การนอน และอาการล้า ระบบจะเริ่มปรับงานครั้งถัดไปโดยไม่ต้องใช้ API",
+      action: "เป้าหมายแรก: Easy run 30 นาที",
+      pace,
+      confidence: 42 + learnedConfidence,
+      preferenceNote,
+      safetyLock: false,
+    };
   }
 
   if (ordered.length < 3) {
@@ -409,6 +561,38 @@ function App() {
     easyHrLow: targets.easyHrLow,
     easyHrHigh: targets.easyHrHigh,
   }), [currentWeekStart, hyroxDay, targets.easyHrHigh, targets.easyHrLow]);
+  const activities = useMemo(
+    () => attachActivityInsights(uploads as ActivityRecord[], sessions),
+    [sessions, uploads],
+  );
+  const activityPlannedSessions = useMemo<ActivityPlannedSession[]>(
+    () => sessions.map(({ id, plannedFor, title, kind, detail }) => ({
+      id,
+      plannedFor,
+      title,
+      kind,
+      detail,
+    })),
+    [sessions],
+  );
+  const activityActualsBySession = useMemo(
+    () => getActivityActualsBySession(activities),
+    [activities],
+  );
+  const completedSessionIds = useMemo(() => {
+    const completed = new Set<string>(Object.keys(checkIns));
+    activities.forEach((activity) => {
+      if (
+        activity.status === "ready"
+        && activity.summary
+        && activity.linkedSessionId
+        && !isDuplicateActivity(activity)
+      ) {
+        completed.add(activity.linkedSessionId);
+      }
+    });
+    return completed;
+  }, [activities, checkIns]);
   const todaySession = useMemo(() => getTodaySession(sessions, calendarNow), [calendarNow, sessions]);
   const currentPhase = useMemo(
     () => getTrainingPhases(calendarNow).find((phase) => phase.status === "active") ?? null,
@@ -417,8 +601,11 @@ function App() {
   const phaseWeekLabel = getPhaseWeekLabel(today, currentPhase);
 
   const completedRuns = useMemo(
-    () => sessions.filter((session) => ["easy", "long", "quality", "race"].includes(session.kind)).filter((session) => checkIns[session.id]).length,
-    [checkIns, sessions],
+    () => sessions
+      .filter((session) => ["easy", "long", "quality", "race"].includes(session.kind))
+      .filter((session) => completedSessionIds.has(session.id))
+      .length,
+    [completedSessionIds, sessions],
   );
   const weeklyRunGoal = useMemo(
     () => sessions.filter((session) => ["easy", "long", "quality", "race"].includes(session.kind)).length,
@@ -455,7 +642,7 @@ function App() {
               {view === "today" && "กลับมาวิ่งอย่างฉลาด"}
               {view === "readiness" && "Morning Readiness"}
               {view === "plan" && "แผนฝึก 22 สัปดาห์"}
-              {view === "upload" && "นำเข้ากิจกรรม"}
+              {view === "upload" && "กิจกรรม"}
               {view === "profile" && "ข้อมูลนักวิ่ง"}
             </h1>
           </div>
@@ -480,10 +667,10 @@ function App() {
 
         <CloudStatusBar configured={cloud.configured} state={cloud.syncState} error={cloud.cloudError} />
 
-        {view === "today" && <TodayView today={today} todaySession={todaySession} phaseWeekLabel={phaseWeekLabel} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} completedRuns={completedRuns} weeklyRunGoal={weeklyRunGoal} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} coachRatings={coachRatings} onSaveCoachRating={cloud.saveCoachRating} morningReadiness={todayReadiness} onNavigate={handleNavigate} />}
+        {view === "today" && <TodayView today={today} todaySession={todaySession} phaseWeekLabel={phaseWeekLabel} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} completedRuns={completedRuns} weeklyRunGoal={weeklyRunGoal} completedSessionIds={completedSessionIds} activityActualsBySession={activityActualsBySession} activities={activities} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} coachRatings={coachRatings} onSaveCoachRating={cloud.saveCoachRating} morningReadiness={todayReadiness} onNavigate={handleNavigate} />}
         {view === "readiness" && <MorningReadinessView cloudEnabled={cloud.configured} latest={cloud.readinessHistory[0] || null} history={cloud.readinessHistory} loading={cloud.syncState === "loading"} onUpload={cloud.uploadReadinessScreenshot} onCreateManualDraft={emptyReadinessDraft} onConfirm={cloud.confirmReadiness} />}
-        {view === "plan" && <PlanView today={today} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} morningReadiness={todayReadiness} />}
-        {view === "upload" && <UploadView uploads={uploads} onUpload={cloud.uploadActivityFiles} cloudEnabled={cloud.configured} />}
+        {view === "plan" && <PlanView today={today} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} checkIns={checkIns} completedSessionIds={completedSessionIds} activityActualsBySession={activityActualsBySession} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} morningReadiness={todayReadiness} />}
+        {view === "upload" && <ActivityCenter activities={activities} plannedSessions={activityPlannedSessions} processingIds={cloud.processingActivityIds} loading={cloud.syncState === "loading"} error={cloud.cloudError} cloudEnabled={cloud.configured} onUpload={cloud.uploadActivityFiles} onProcess={cloud.processActivity} onLinkSession={cloud.linkActivityToSession} onRetry={cloud.retryActivity} />}
         {view === "profile" && <ProfileView today={today} metrics={metrics} onSaveThreshold={cloud.saveThreshold} onSaveBenchmark={cloud.saveBenchmark} targets={targets} />}
       </main>
 
@@ -799,6 +986,9 @@ function TodayView({
   setHyroxDay,
   completedRuns,
   weeklyRunGoal,
+  completedSessionIds,
+  activityActualsBySession,
+  activities,
   checkIns,
   onSaveCheckIn,
   coachRatings,
@@ -815,6 +1005,9 @@ function TodayView({
   setHyroxDay: (day: HyroxDay) => void;
   completedRuns: number;
   weeklyRunGoal: number;
+  completedSessionIds: ReadonlySet<string>;
+  activityActualsBySession: ReadonlyMap<string, ActivityActuals>;
+  activities: readonly ActivityRecord[];
   checkIns: Record<string, CheckIn>;
   onSaveCheckIn: (sessionId: string, value: CheckIn) => Promise<void>;
   coachRatings: CoachRatingEvent[];
@@ -823,7 +1016,7 @@ function TodayView({
   onNavigate: (view: View) => void;
 }) {
   const preferenceModel = useMemo(() => getCoachPreferenceModel(coachRatings), [coachRatings]);
-  const coachFeedback = getLocalCoachFeedback(checkIns, preferenceModel, morningReadiness);
+  const coachFeedback = getLocalCoachFeedback(checkIns, preferenceModel, morningReadiness, activities);
   const currentRating = coachRatings.find((event) => event.recommendationId === coachFeedback.recommendationId)?.rating;
   const guidance = getTodayGuidance(todaySession, targets);
 
@@ -876,7 +1069,7 @@ function TodayView({
             </ol>
           </div>
           {todaySession && todaySession.kind !== "rest" ? (
-            <CheckInDialog key={todaySession.id} session={todaySession} existing={checkIns[todaySession.id]} onSave={(value) => onSaveCheckIn(todaySession.id, value)}>
+            <CheckInDialog key={todaySession.id} session={todaySession} existing={checkIns[todaySession.id]} objectiveActuals={activityActualsBySession.get(todaySession.id)} onSave={(value) => onSaveCheckIn(todaySession.id, value)}>
               <button type="button" className="mt-10 flex min-h-12 w-full items-center justify-between bg-coral px-4 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/90 focus-visible:ring-2 focus-visible:ring-sheet">
                 {checkIns[todaySession.id] ? "แก้ไขเช็กอินวันนี้" : "เช็กอินหลังซ้อม"}
                 <ChevronRight aria-hidden="true" className="size-5" />
@@ -903,11 +1096,11 @@ function TodayView({
             </button>
           </div>
 
-          <WeekendPlanner sessions={sessions} hyroxDay={hyroxDay} onChange={setHyroxDay} checkIns={checkIns} />
+          <WeekendPlanner sessions={sessions} hyroxDay={hyroxDay} onChange={setHyroxDay} checkIns={checkIns} completedSessionIds={completedSessionIds} />
 
           <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20 bg-sheet/70">
             {sessions.map((session) => (
-              <SessionRow key={session.id} session={session} complete={Boolean(checkIns[session.id])} isToday={session.plannedFor === today} />
+              <SessionRow key={session.id} session={session} complete={completedSessionIds.has(session.id)} isToday={session.plannedFor === today} />
             ))}
           </div>
         </div>
@@ -1017,7 +1210,7 @@ function SessionRow({ session, complete, isToday = false }: { session: Session; 
         </div>
         <p className="line-clamp-2 text-sm text-ink/50 sm:line-clamp-1">{session.detail}</p>
       </div>
-      <div className={cn("grid size-8 place-items-center rounded-full border", complete ? "border-moss bg-moss text-sheet" : "border-ink/20 text-transparent")} aria-label={complete ? "เช็กอินแล้ว" : "ยังไม่เช็กอิน"}>
+      <div className={cn("grid size-8 place-items-center rounded-full border", complete ? "border-moss bg-moss text-sheet" : "border-ink/20 text-transparent")} aria-label={complete ? "บันทึกผลการซ้อมแล้ว" : "ยังไม่มีผลการซ้อม"}>
         <Check aria-hidden="true" className="size-4" />
       </div>
     </div>
@@ -1062,7 +1255,19 @@ function getWeekendSuggestion(hyroxDay: HyroxDay, checkIns: Record<string, Check
   };
 }
 
-function WeekendPlanner({ sessions, hyroxDay, onChange, checkIns }: { sessions: Session[]; hyroxDay: HyroxDay; onChange: (day: HyroxDay) => void; checkIns: Record<string, CheckIn> }) {
+function WeekendPlanner({
+  sessions,
+  hyroxDay,
+  onChange,
+  checkIns,
+  completedSessionIds,
+}: {
+  sessions: Session[];
+  hyroxDay: HyroxDay;
+  onChange: (day: HyroxDay) => void;
+  checkIns: Record<string, CheckIn>;
+  completedSessionIds: ReadonlySet<string>;
+}) {
   const raceSession = sessions.find((session) => session.kind === "race");
   if (raceSession) {
     return (
@@ -1084,8 +1289,8 @@ function WeekendPlanner({ sessions, hyroxDay, onChange, checkIns }: { sessions: 
   const saturdaySession = sessions[5];
   const sundaySession = sessions[6];
   const weekendLocked = Boolean(
-    (saturdaySession && checkIns[saturdaySession.id])
-    || (sundaySession && checkIns[sundaySession.id]),
+    (saturdaySession && completedSessionIds.has(saturdaySession.id))
+    || (sundaySession && completedSessionIds.has(sundaySession.id)),
   );
   const options: Array<{ value: HyroxDay; day: string; detail: string }> = [
     { value: "sat", day: "เสาร์", detail: `${saturdaySession ? formatThaiDate(saturdaySession.plannedFor, { includeYear: false }) : ""} · 16:10` },
@@ -1096,7 +1301,7 @@ function WeekendPlanner({ sessions, hyroxDay, onChange, checkIns }: { sessions: 
     <section className="mt-4 grid border border-ink/20 bg-sheet xl:grid-cols-[minmax(0,1fr)_minmax(16rem,0.85fr)]" aria-labelledby="weekend-planner-heading">
       <fieldset className="grid gap-3 p-4 sm:p-5">
         <legend id="weekend-planner-heading" className="px-1 font-display text-xs font-semibold uppercase text-ink/45">เลือกวัน HYROX สัปดาห์นี้</legend>
-        {weekendLocked && <p id="weekend-plan-lock" className="text-xs text-ink/55">ล็อกวันแล้ว เพราะมี check-in ของสุดสัปดาห์นี้</p>}
+        {weekendLocked && <p id="weekend-plan-lock" className="text-xs text-ink/55">ล็อกวันแล้ว เพราะมีผลการซ้อมของสุดสัปดาห์นี้</p>}
         <div className="grid gap-2 sm:grid-cols-2">
           {options.map((option) => {
             const selected = hyroxDay === option.value;
@@ -1238,6 +1443,8 @@ function PlanView({
   hyroxDay,
   setHyroxDay,
   checkIns,
+  completedSessionIds,
+  activityActualsBySession,
   onSaveCheckIn,
   morningReadiness,
 }: {
@@ -1247,6 +1454,8 @@ function PlanView({
   hyroxDay: HyroxDay;
   setHyroxDay: (day: HyroxDay) => void;
   checkIns: Record<string, CheckIn>;
+  completedSessionIds: ReadonlySet<string>;
+  activityActualsBySession: ReadonlyMap<string, ActivityActuals>;
   onSaveCheckIn: (sessionId: string, value: CheckIn) => Promise<void>;
   morningReadiness: DailyReadiness | null;
 }) {
@@ -1310,13 +1519,13 @@ function PlanView({
             <p className="text-sm tabular-nums text-ink/55">วิ่ง {plannedRunCount} ครั้ง · {plannedHyroxCount ? `HYROX ${plannedHyroxCount} ครั้ง` : "พัก HYROX"}</p>
           </div>
           {morningReadiness && <MorningPlanDecision readiness={morningReadiness} />}
-          <WeekendPlanner sessions={sessions} hyroxDay={hyroxDay} onChange={setHyroxDay} checkIns={checkIns} />
+          <WeekendPlanner sessions={sessions} hyroxDay={hyroxDay} onChange={setHyroxDay} checkIns={checkIns} completedSessionIds={completedSessionIds} />
           <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20">
             {sessions.map((session) => (
               <div key={session.id} className="flex items-center gap-3">
-                <div className="min-w-0 flex-1"><SessionRow session={session} complete={Boolean(checkIns[session.id])} isToday={session.plannedFor === today} /></div>
+                <div className="min-w-0 flex-1"><SessionRow session={session} complete={completedSessionIds.has(session.id)} isToday={session.plannedFor === today} /></div>
                 {session.kind !== "rest" && (
-                  <CheckInDialog session={session} existing={checkIns[session.id]} onSave={(value) => onSaveCheckIn(session.id, value)}>
+                  <CheckInDialog session={session} existing={checkIns[session.id]} objectiveActuals={activityActualsBySession.get(session.id)} onSave={(value) => onSaveCheckIn(session.id, value)}>
                     <button type="button" className="grid size-11 shrink-0 place-items-center border border-ink/20 bg-sheet outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral" aria-label={`เช็กอิน ${session.title}`}>
                       <Plus aria-hidden="true" className="size-5" />
                     </button>
@@ -1326,92 +1535,6 @@ function PlanView({
             ))}
           </div>
         </div>
-      </div>
-    </div>
-  );
-}
-
-function UploadView({ uploads, onUpload, cloudEnabled }: { uploads: UploadRecord[]; onUpload: (files: File[]) => Promise<void>; cloudEnabled: boolean }) {
-  const inputRef = useRef<HTMLInputElement>(null);
-  const [dragging, setDragging] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [error, setError] = useState("");
-
-  async function handleFiles(files: FileList | null) {
-    if (!files?.length) return;
-    const accepted = Array.from(files).filter((file) => /\.(fit|gpx|tcx)$/i.test(file.name));
-    if (!accepted.length) {
-      setError("รองรับเฉพาะไฟล์ FIT, GPX และ TCX");
-      return;
-    }
-    setUploading(true);
-    setError("");
-    try {
-      await onUpload(accepted);
-      toast.success(cloudEnabled ? `อัปโหลดขึ้น private storage แล้ว ${accepted.length} ไฟล์` : `รับไฟล์ใน Preview แล้ว ${accepted.length} ไฟล์`);
-      if (inputRef.current) inputRef.current.value = "";
-    } catch (nextError) {
-      setError(nextError instanceof Error ? nextError.message : "อัปโหลดไฟล์ไม่สำเร็จ");
-    } finally {
-      setUploading(false);
-    }
-  }
-
-  return (
-    <div className="px-5 py-6 sm:px-8 lg:px-10 lg:py-8">
-      <div className="mx-auto max-w-5xl">
-        <section className="grid border border-ink bg-sheet xl:grid-cols-[minmax(0,1fr)_19rem]">
-          <div
-            className={cn("grid min-h-80 place-items-center p-6 text-center outline-none sm:p-10", dragging && "bg-fog")}
-            onDragEnter={(event) => { event.preventDefault(); setDragging(true); }}
-            onDragOver={(event) => event.preventDefault()}
-            onDragLeave={() => setDragging(false)}
-            onDrop={(event) => { event.preventDefault(); setDragging(false); void handleFiles(event.dataTransfer.files); }}
-            aria-busy={uploading}
-          >
-            <div className="max-w-xl">
-              <div className="mx-auto grid size-16 place-items-center bg-coral"><FileUp aria-hidden="true" className="size-7" /></div>
-              <h2 className="mt-6 font-display text-3xl font-semibold text-balance">มีไฟล์เมื่อไร ค่อยโยนไว้ตรงนี้</h2>
-              <p className="mt-3 text-base leading-7 text-pretty text-ink/60">ไม่มีไฟล์ก็ใช้ตารางและ check‑in ได้ตามปกติ เมื่อมี FIT ระบบจะเก็บต้นฉบับใน private bucket เพื่อใช้วิเคราะห์ภายหลัง</p>
-              <input ref={inputRef} className="sr-only" type="file" accept=".fit,.gpx,.tcx" multiple onChange={(event) => void handleFiles(event.target.files)} />
-              <button type="button" disabled={uploading} onClick={() => inputRef.current?.click()} className="mt-7 min-h-12 bg-ink px-6 font-display text-sm font-semibold text-sheet outline-none hover:bg-moss focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-60">
-                {uploading ? "กำลังอัปโหลด…" : "เลือกไฟล์จากเครื่อง"}
-              </button>
-              <p className="mt-3 text-xs text-ink/40">FIT · GPX · TCX</p>
-              {error && <p role="alert" className="mt-4 border-l-4 border-coral bg-coral/10 px-4 py-3 text-left text-sm text-ink">{error}</p>}
-            </div>
-          </div>
-          <div className="border-t border-ink bg-ink p-6 text-sheet xl:border-l xl:border-t-0">
-            <p className="font-display text-xs font-semibold uppercase text-coral">ไม่ต้องมีไฟล์ก็เก็บได้</p>
-            <ul className="mt-6 grid gap-5 text-sm text-sheet/75">
-              <li className="flex gap-3"><Check aria-hidden="true" className="size-5 shrink-0 text-coral" /><span>ทำตามตารางหรือไม่</span></li>
-              <li className="flex gap-3"><Check aria-hidden="true" className="size-5 shrink-0 text-coral" /><span>RPE และอาการล้า</span></li>
-              <li className="flex gap-3"><Check aria-hidden="true" className="size-5 shrink-0 text-coral" /><span>ชั่วโมงนอน</span></li>
-              <li className="flex gap-3"><Check aria-hidden="true" className="size-5 shrink-0 text-coral" /><span>สัญญาณเจ็บ</span></li>
-            </ul>
-          </div>
-        </section>
-
-        <section className="mt-10">
-          <div className="flex items-end justify-between gap-4"><div><p className="font-display text-xs font-semibold uppercase text-ink/45">Private activity storage</p><h2 className="mt-1 font-display text-2xl font-semibold">ไฟล์ล่าสุด</h2></div><span className="text-sm text-ink/50">{uploads.length} ไฟล์</span></div>
-          {uploads.length === 0 ? (
-            <div className="mt-4 border-y border-ink/20 py-10 text-center">
-              <p className="font-medium">ยังไม่มีไฟล์กิจกรรม</p>
-              <p className="mt-1 text-sm text-ink/50">เริ่มจากตารางซ้อมก่อนได้ แล้วกลับมาเมื่อพร้อม</p>
-              <button type="button" onClick={() => inputRef.current?.click()} className="mt-5 min-h-11 text-sm font-medium underline decoration-ink/30 underline-offset-4 outline-none hover:decoration-ink focus-visible:ring-2 focus-visible:ring-coral">อัปโหลดไฟล์แรก</button>
-            </div>
-          ) : (
-            <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20">
-              {uploads.map((file, index) => (
-                <div key={`${file.name}-${file.uploadedAt}-${index}`} className="grid grid-cols-[2.5rem_minmax(0,1fr)_auto] items-center gap-4 py-4">
-                  <div className="grid size-10 place-items-center border border-ink/20 bg-sheet"><Activity aria-hidden="true" className="size-5" /></div>
-                  <div className="min-w-0"><p className="break-all text-sm font-medium">{file.name}</p><p className="text-xs text-ink/45">{(file.size / 1024).toFixed(0)} KB</p></div>
-                  <span className="bg-moss px-2 py-1 text-xs text-sheet">{file.status === "ready" ? "พร้อมวิเคราะห์" : "เก็บบน Cloud แล้ว"}</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
       </div>
     </div>
   );
@@ -1734,7 +1857,19 @@ function BenchmarkDialog({ metrics, onSave, children }: { metrics: AthleteMetric
   );
 }
 
-function CheckInDialog({ session, existing, onSave, children }: { session: Session; existing?: CheckIn; onSave: (value: CheckIn) => Promise<void>; children: React.ReactNode }) {
+function CheckInDialog({
+  session,
+  existing,
+  objectiveActuals,
+  onSave,
+  children,
+}: {
+  session: Session;
+  existing?: CheckIn;
+  objectiveActuals?: ActivityActuals;
+  onSave: (value: CheckIn) => Promise<void>;
+  children: React.ReactNode;
+}) {
   const [open, setOpen] = useState(false);
   const [rpe, setRpe] = useState(existing?.rpe ?? 3);
   const [soreness, setSoreness] = useState(existing?.soreness ?? 1);
@@ -1742,10 +1877,21 @@ function CheckInDialog({ session, existing, onSave, children }: { session: Sessi
   const [pain, setPain] = useState(existing?.pain ?? false);
   const [note, setNote] = useState(existing?.note ?? "");
   const suggestedMinutes = session.detail.match(/\d+/)?.[0] ?? "";
-  const [actualMinutes, setActualMinutes] = useState(existing?.actualMinutes ?? suggestedMinutes);
-  const [distanceKm, setDistanceKm] = useState(existing?.distanceKm ?? "");
+  const [actualMinutes, setActualMinutes] = useState(existing?.actualMinutes ?? objectiveActuals?.minutes ?? suggestedMinutes);
+  const [distanceKm, setDistanceKm] = useState(existing?.distanceKm ?? objectiveActuals?.distanceKm ?? "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+
+  function resetDraft() {
+    setRpe(existing?.rpe ?? 3);
+    setSoreness(existing?.soreness ?? 1);
+    setSleep(existing?.sleep ?? "7");
+    setPain(existing?.pain ?? false);
+    setNote(existing?.note ?? "");
+    setActualMinutes(existing?.actualMinutes ?? objectiveActuals?.minutes ?? suggestedMinutes);
+    setDistanceKm(existing?.distanceKm ?? objectiveActuals?.distanceKm ?? "");
+    setError("");
+  }
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
@@ -1775,7 +1921,13 @@ function CheckInDialog({ session, existing, onSave, children }: { session: Sessi
   }
 
   return (
-    <Dialog.Root open={open} onOpenChange={setOpen}>
+    <Dialog.Root
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (nextOpen) resetDraft();
+        setOpen(nextOpen);
+      }}
+    >
       <Dialog.Trigger asChild>{children}</Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/70" />

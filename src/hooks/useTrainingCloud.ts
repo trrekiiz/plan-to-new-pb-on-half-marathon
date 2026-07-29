@@ -3,6 +3,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { prepareReadinessScreenshot } from "../lib/readiness-image";
 import { isSupabaseConfigured, supabase } from "../lib/supabase";
 import { isIsoDate as isCalendarIsoDate, type IsoDate } from "../lib/training-calendar";
+import type {
+  ActivityFileType,
+  ActivityProcessingStatus,
+  ActivityRecord,
+  ActivitySummary,
+} from "../types/activity";
 import {
   emptyReadinessDraft,
   localDateString,
@@ -17,7 +23,6 @@ import type {
   CoachRatingEvent,
   HyroxDay,
   TrainingSessionId,
-  UploadRecord,
   WorkoutKind,
 } from "../types/training";
 
@@ -27,6 +32,8 @@ type ProfileRow = Record<string, unknown>;
 
 const readinessLabels = new Set<ReadinessLabel>(["poor", "low", "moderate", "high", "prime", "unknown"]);
 const workoutKinds = new Set<WorkoutKind>(["rest", "easy", "quality", "hyrox", "long", "race"]);
+const activityStatuses = new Set<ActivityProcessingStatus>(["uploaded", "processing", "ready", "failed"]);
+const activityFileTypes = new Set<ActivityFileType>(["fit", "gpx", "tcx"]);
 
 function optionalNumber(value: unknown) {
   if (value === null || value === undefined || value === "") return undefined;
@@ -146,6 +153,50 @@ function readinessFromRow(row: Record<string, unknown>): DailyReadiness {
   };
 }
 
+function activityFromRow(row: Record<string, unknown>): ActivityRecord {
+  const status = activityStatuses.has(row.status as ActivityProcessingStatus)
+    ? row.status as ActivityProcessingStatus
+    : "uploaded";
+  const fileType = activityFileTypes.has(row.file_type as ActivityFileType)
+    ? row.file_type as ActivityFileType
+    : null;
+  const summary = row.summary && typeof row.summary === "object"
+    ? row.summary as ActivitySummary
+    : null;
+
+  return {
+    id: String(row.id),
+    name: String(row.original_name || "activity"),
+    size: requiredNumber(row.size_bytes, 0),
+    uploadedAt: String(row.uploaded_at || new Date().toISOString()),
+    status,
+    fileType,
+    processedAt: row.processed_at ? String(row.processed_at) : null,
+    processingStartedAt: row.processing_started_at ? String(row.processing_started_at) : null,
+    processingLeaseExpiresAt: row.processing_lease_expires_at ? String(row.processing_lease_expires_at) : null,
+    processingAttemptCount: requiredNumber(row.processing_attempt_count, 0),
+    parseError: row.parse_error ? String(row.parse_error) : null,
+    summary,
+    linkedSessionId: row.planned_session_id ? String(row.planned_session_id) : null,
+    duplicateOfFileId: row.duplicate_of_file_id ? String(row.duplicate_of_file_id) : null,
+  };
+}
+
+function activityThresholdsAreStale(activity: ActivityRecord, metrics: AthleteMetrics) {
+  if (activity.status !== "ready" || !activity.summary || activity.duplicateOfFileId) return false;
+  const snapshot = activity.summary.thresholds;
+  return snapshot.hrMax !== metrics.hrMax
+    || snapshot.ltHr !== metrics.ltHr
+    || snapshot.ltPower !== metrics.ltPower
+    || snapshot.vt1Hr !== (metrics.vt1Hr ?? null);
+}
+
+function processingLeaseExpired(activity: ActivityRecord) {
+  if (activity.status !== "processing") return false;
+  const expiresAt = Date.parse(activity.processingLeaseExpiresAt || "");
+  return !Number.isFinite(expiresAt) || expiresAt <= Date.now();
+}
+
 function sortReadinessHistory(entries: DailyReadiness[]) {
   return [...entries].sort((left, right) =>
     right.readinessDate.localeCompare(left.readinessDate)
@@ -195,7 +246,8 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
   const [syncState, setSyncState] = useState<SyncState>(isSupabaseConfigured ? "loading" : "preview");
   const [cloudError, setCloudError] = useState("");
   const [checkIns, setCheckIns] = useState<Record<string, CheckIn>>({});
-  const [uploads, setUploads] = useState<UploadRecord[]>([]);
+  const [uploads, setUploads] = useState<ActivityRecord[]>([]);
+  const [processingActivityIds, setProcessingActivityIds] = useState<string[]>([]);
   const [hyroxDay, setHyroxDayState] = useState<HyroxDay>("sat");
   const [metrics, setMetricsState] = useState<AthleteMetrics>(defaultMetrics);
   const [coachRatings, setCoachRatings] = useState<CoachRatingEvent[]>([]);
@@ -203,6 +255,8 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
   const hyroxSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const latestHyroxMutationRef = useRef(0);
   const optimisticHyroxDayRef = useRef<HyroxDay>("sat");
+  const processingActivitiesRef = useRef(new Set<string>());
+  const backfillAttemptedRef = useRef(new Set<string>());
 
   useEffect(() => {
     if (!supabase) return;
@@ -226,6 +280,9 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       if (!nextSession) {
         setCheckIns({});
         setUploads([]);
+        setProcessingActivityIds([]);
+        processingActivitiesRef.current.clear();
+        backfillAttemptedRef.current.clear();
         setCoachRatings([]);
         setReadinessHistory([]);
         setMetricsState(defaultMetrics);
@@ -298,13 +355,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
       optimisticHyroxDayRef.current = nextHyroxDay;
       setHyroxDayState(nextHyroxDay);
       setCheckIns(nextCheckIns);
-      setUploads((uploadResult.data || []).map((row) => ({
-        id: row.id,
-        name: row.original_name,
-        size: Number(row.size_bytes),
-        uploadedAt: row.uploaded_at,
-        status: row.status,
-      })));
+      setUploads((uploadResult.data || []).map((row) => activityFromRow(row as Record<string, unknown>)));
       setCoachRatings((ratingResult.data || []).map((row) => ({
         recommendationId: row.recommendation_id,
         rating: row.rating,
@@ -388,6 +439,9 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
 
   async function saveThreshold(nextMetrics: AthleteMetrics) {
     const previous = metrics;
+    // A successful threshold change makes every persisted zone/easy-range
+    // projection eligible for a fresh server-side analysis.
+    backfillAttemptedRef.current.clear();
     setMetricsState(nextMetrics);
     const client = supabase;
     if (!client || !session) return;
@@ -505,6 +559,111 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     }
   }
 
+  const refreshActivity = useCallback(async (activityId: string) => {
+    const client = supabase;
+    if (!client || !session) return null;
+    const { data, error } = await client
+      .from("activity_files")
+      .select("*")
+      .eq("user_id", session.user.id)
+      .eq("id", activityId)
+      .single();
+    if (error) throw error;
+    const activity = activityFromRow(data as Record<string, unknown>);
+    setUploads((current) => current.map((item) => item.id === activityId ? activity : item));
+    return activity;
+  }, [session]);
+
+  const processActivity = useCallback(async (activityId: string) => {
+    const client = supabase;
+    if (!client || !session) throw new Error("ต้องเข้าสู่ระบบก่อนวิเคราะห์กิจกรรม");
+    if (processingActivitiesRef.current.has(activityId)) return;
+
+    processingActivitiesRef.current.add(activityId);
+    setProcessingActivityIds((current) => current.includes(activityId) ? current : [...current, activityId]);
+    try {
+      const response = await fetch("/api/activity/process", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ fileId: activityId }),
+      });
+      const body = await response.json().catch(() => ({})) as { error?: string };
+      await refreshActivity(activityId).catch(() => null);
+      if (!response.ok) throw new Error(body.error || "วิเคราะห์กิจกรรมไม่สำเร็จ");
+    } catch (error) {
+      await refreshActivity(activityId).catch(() => null);
+      throw error;
+    } finally {
+      processingActivitiesRef.current.delete(activityId);
+      setProcessingActivityIds((current) => current.filter((id) => id !== activityId));
+    }
+  }, [refreshActivity, session]);
+
+  const retryActivity = useCallback(async (activityId: string) => {
+    backfillAttemptedRef.current.add(activityId);
+    await processActivity(activityId);
+  }, [processActivity]);
+
+  const linkActivityToSession = useCallback(async (activityId: string, sessionId: string | null) => {
+    const client = supabase;
+    if (!client || !session) throw new Error("ต้องเข้าสู่ระบบก่อนจับคู่ session");
+    const previous = uploads.find((activity) => activity.id === activityId)?.linkedSessionId ?? null;
+    setUploads((current) => current.map((activity) =>
+      activity.id === activityId ? { ...activity, linkedSessionId: sessionId } : activity));
+    try {
+      const { data, error } = await client.rpc("set_activity_file_session", {
+        p_file_id: activityId,
+        p_planned_session_id: sessionId,
+      });
+      if (error) throw error;
+      if (data !== true) throw new Error("จับคู่กิจกรรมกับ session ไม่สำเร็จ");
+    } catch (error) {
+      setUploads((current) => current.map((activity) =>
+        activity.id === activityId ? { ...activity, linkedSessionId: previous } : activity));
+      throw error;
+    }
+  }, [session, uploads]);
+
+  useEffect(() => {
+    if (!session || !dataReady || syncState === "saving") return;
+    const pending = uploads
+      .filter((activity) =>
+        (
+          activity.status === "uploaded"
+          || processingLeaseExpired(activity)
+          || activityThresholdsAreStale(activity, metrics)
+        )
+        && !backfillAttemptedRef.current.has(activity.id)
+        && !processingActivitiesRef.current.has(activity.id))
+      .slice(0, 2);
+    if (pending.length === 0) {
+      const nextLease = uploads
+        .filter((activity) =>
+          activity.status === "processing"
+          && !backfillAttemptedRef.current.has(activity.id)
+          && !processingActivitiesRef.current.has(activity.id))
+        .map((activity) => ({
+          id: activity.id,
+          expiresAt: Date.parse(activity.processingLeaseExpiresAt || ""),
+        }))
+        .filter((lease) => Number.isFinite(lease.expiresAt))
+        .sort((left, right) => left.expiresAt - right.expiresAt)[0];
+      if (!nextLease) return;
+      const timer = window.setTimeout(() => {
+        if (processingActivitiesRef.current.has(nextLease.id)) return;
+        backfillAttemptedRef.current.add(nextLease.id);
+        void processActivity(nextLease.id).catch(() => undefined);
+      }, Math.max(100, nextLease.expiresAt - Date.now() + 100));
+      return () => window.clearTimeout(timer);
+    }
+
+    pending.forEach((activity) => backfillAttemptedRef.current.add(activity.id));
+    void Promise.allSettled(pending.map((activity) => processActivity(activity.id)));
+  }, [dataReady, metrics, processActivity, session, syncState, uploads]);
+
   async function uploadActivityFiles(files: File[]) {
     const accepted = files.filter((file) => /\.(fit|gpx|tcx)$/i.test(file.name));
     if (!accepted.length) throw new Error("รองรับเฉพาะไฟล์ FIT, GPX และ TCX");
@@ -512,42 +671,81 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
 
     const client = supabase;
     if (!client || !session) {
+      const uploadedAt = new Date().toISOString();
       setUploads((current) => [
-        ...accepted.map((file) => ({ name: file.name, size: file.size, uploadedAt: new Date().toISOString(), status: "uploaded" as const })),
+        ...accepted.map((file): ActivityRecord => ({
+          id: crypto.randomUUID(),
+          name: file.name,
+          size: file.size,
+          uploadedAt,
+          status: "uploaded",
+          fileType: activityFileTypes.has(file.name.split(".").pop()?.toLowerCase() as ActivityFileType)
+            ? file.name.split(".").pop()?.toLowerCase() as ActivityFileType
+            : null,
+        })),
         ...current,
       ]);
       return;
     }
 
-    await withSavingState(async () => {
-      const records: UploadRecord[] = [];
-      for (const file of accepted) {
-        const extension = file.name.split(".").pop()?.toLowerCase() || "fit";
-        const id = crypto.randomUUID();
-        const storagePath = `${session.user.id}/${id}.${extension}`;
-        const { error: uploadError } = await client.storage.from("activity-files").upload(storagePath, file, {
-          cacheControl: "3600",
-          contentType: file.type || "application/octet-stream",
-          upsert: false,
-        });
-        if (uploadError) throw uploadError;
+    const records: ActivityRecord[] = [];
+    const revealAndProcessUploadedRecords = () => {
+      if (!records.length) return;
+      setUploads((current) => {
+        const known = new Set(current.map((activity) => activity.id));
+        return [
+          ...records.filter((record) => !known.has(record.id)).slice().reverse(),
+          ...current,
+        ];
+      });
+      records.forEach((record) => backfillAttemptedRef.current.add(record.id));
+      void Promise.allSettled(records.map((record) => processActivity(record.id)));
+    };
 
-        const uploadedAt = new Date().toISOString();
-        const { error: rowError } = await client.from("activity_files").insert({
-          id,
-          user_id: session.user.id,
-          original_name: file.name,
-          size_bytes: file.size,
-          storage_path: storagePath,
-          file_type: extension,
-          status: "uploaded",
-          uploaded_at: uploadedAt,
-        });
-        if (rowError) throw rowError;
-        records.push({ id, name: file.name, size: file.size, uploadedAt, status: "uploaded" });
-      }
-      setUploads((current) => [...records.reverse(), ...current]);
-    });
+    try {
+      await withSavingState(async () => {
+        for (const file of accepted) {
+          const extension = file.name.split(".").pop()?.toLowerCase() as ActivityFileType;
+          const id = crypto.randomUUID();
+          const storagePath = `${session.user.id}/${id}.${extension}`;
+          const { error: uploadError } = await client.storage.from("activity-files").upload(storagePath, file, {
+            cacheControl: "3600",
+            contentType: file.type || "application/octet-stream",
+            upsert: false,
+          });
+          if (uploadError) throw uploadError;
+
+          const uploadedAt = new Date().toISOString();
+          const { error: rowError } = await client.from("activity_files").insert({
+            id,
+            user_id: session.user.id,
+            original_name: file.name,
+            size_bytes: file.size,
+            storage_path: storagePath,
+            file_type: extension,
+            status: "uploaded",
+            uploaded_at: uploadedAt,
+          });
+          if (rowError) {
+            await client.storage.from("activity-files").remove([storagePath]);
+            throw rowError;
+          }
+          records.push({
+            id,
+            name: file.name,
+            size: file.size,
+            uploadedAt,
+            status: "uploaded",
+            fileType: extension,
+          });
+        }
+      });
+    } catch (error) {
+      revealAndProcessUploadedRecords();
+      throw error;
+    }
+
+    revealAndProcessUploadedRecords();
   }
 
   async function uploadReadinessScreenshot(file: File): Promise<ReadinessDraft> {
@@ -704,6 +902,7 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     dataReady,
     hyroxDay,
     metrics,
+    processingActivityIds,
     readinessHistory,
     session,
     signInWithEmail,
@@ -715,6 +914,9 @@ export function useTrainingCloud(defaultMetrics: AthleteMetrics, currentWeekStar
     saveThreshold,
     confirmReadiness,
     syncState,
+    linkActivityToSession,
+    processActivity,
+    retryActivity,
     uploadActivityFiles,
     uploadReadinessScreenshot,
     uploads,
