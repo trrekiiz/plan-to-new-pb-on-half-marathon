@@ -8,7 +8,8 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "npm run typecheck && vite build",
+    "build": "npm run build:activity-function && npm run typecheck && vite build",
+    "build:activity-function": "esbuild api/_lib/activity-handler.ts --bundle --minify --platform=node --format=esm --target=node22 --external:@supabase/supabase-js --outfile=api/activity/process.js",
     "test": "tsx --test tests/*.test.ts",
     "typecheck": "npm run typecheck:app && npm run typecheck:api",
     "typecheck:app": "tsc -b --pretty false",
@@ -36,6 +37,7 @@
     "@types/react": "^19.1.16",
     "@types/react-dom": "^19.1.9",
     "@vitejs/plugin-react": "^4.6.0",
+    "esbuild": "^0.28.1",
     "tailwindcss": "^4.1.14",
     "tsx": "^4.23.1",
     "typescript": "~5.8.3",

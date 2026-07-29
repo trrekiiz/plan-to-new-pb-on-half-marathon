@@ -1,6 +1,6 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
-import { parseActivityFile } from "../_lib/activity-parser";
-import { MAX_ACTIVITY_BYTES, finiteNumber } from "../_lib/activity-summary";
+import { parseActivityFile } from "./activity-parser";
+import { MAX_ACTIVITY_BYTES, finiteNumber } from "./activity-summary";
 import type { ActivityFileType, ActivitySummary, ActivityThresholds } from "../../src/types/activity";
 
 const ACTIVITY_BUCKET = "activity-files";
