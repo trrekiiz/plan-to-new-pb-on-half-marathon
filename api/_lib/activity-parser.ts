@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import type { ActivityFileType, ActivitySummary, ActivityThresholds } from "../../src/types/activity.ts";
-import { parseFitActivity } from "./activity-fit.ts";
-import { MAX_ACTIVITY_BYTES, summarizeActivity } from "./activity-summary.ts";
-import { parseGpxActivity, parseTcxActivity } from "./activity-xml.ts";
+import type { ActivityFileType, ActivitySummary, ActivityThresholds } from "../../src/types/activity";
+import { parseFitActivity } from "./activity-fit";
+import { MAX_ACTIVITY_BYTES, summarizeActivity } from "./activity-summary";
+import { parseGpxActivity, parseTcxActivity } from "./activity-xml";
 
 export function parseActivityFile(
   fileType: ActivityFileType,

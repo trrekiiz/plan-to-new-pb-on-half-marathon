@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { Decoder, Stream, type FitMessages, type LapMesg, type RecordMesg } from "@garmin/fitsdk";
-import type { ActivityLap } from "../../src/types/activity.ts";
+import type { ActivityLap } from "../../src/types/activity";
 import {
   MAX_ACTIVITY_RECORDS,
   finiteNumber,
@@ -12,7 +12,7 @@ import {
   round,
   type RawActivity,
   type RawActivitySample,
-} from "./activity-summary.ts";
+} from "./activity-summary";
 
 export function parseFitActivity(bytes: Uint8Array): RawActivity {
   const stream = Stream.fromBuffer(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));

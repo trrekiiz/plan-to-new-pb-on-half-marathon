@@ -10,7 +10,7 @@ import type {
   ActivityThresholds,
   ActivityZone,
   ActivityZoneDistribution,
-} from "../../src/types/activity.ts";
+} from "../../src/types/activity";
 
 export const ACTIVITY_TIME_ZONE = "Asia/Bangkok" as const;
 export const MAX_ACTIVITY_BYTES = 50 * 1024 * 1024;

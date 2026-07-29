@@ -1,7 +1,7 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
-import { parseActivityFile } from "../_lib/activity-parser.ts";
-import { MAX_ACTIVITY_BYTES, finiteNumber } from "../_lib/activity-summary.ts";
-import type { ActivityFileType, ActivitySummary, ActivityThresholds } from "../../src/types/activity.ts";
+import { parseActivityFile } from "../_lib/activity-parser";
+import { MAX_ACTIVITY_BYTES, finiteNumber } from "../_lib/activity-summary";
+import type { ActivityFileType, ActivitySummary, ActivityThresholds } from "../../src/types/activity";
 
 const ACTIVITY_BUCKET = "activity-files";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;

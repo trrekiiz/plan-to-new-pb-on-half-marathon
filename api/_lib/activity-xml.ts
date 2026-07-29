@@ -1,5 +1,5 @@
 import { XMLParser, XMLValidator } from "fast-xml-parser";
-import type { ActivityLap } from "../../src/types/activity.ts";
+import type { ActivityLap } from "../../src/types/activity";
 import {
   MAX_ACTIVITY_RECORDS,
   finiteNumber,
@@ -11,7 +11,7 @@ import {
   round,
   type RawActivity,
   type RawActivitySample,
-} from "./activity-summary.ts";
+} from "./activity-summary";
 
 type XmlObject = Record<string, unknown>;
 

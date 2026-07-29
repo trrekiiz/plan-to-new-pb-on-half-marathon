@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "vite",
     "build": "npm run typecheck && vite build",
-    "test": "node --test tests/*.test.ts",
+    "test": "tsx --test tests/*.test.ts",
     "typecheck": "npm run typecheck:app && npm run typecheck:api",
     "typecheck:app": "tsc -b --pretty false",
     "typecheck:api": "tsc -p tsconfig.api.json --pretty false",
@@ -37,6 +37,7 @@
     "@types/react-dom": "^19.1.9",
     "@vitejs/plugin-react": "^4.6.0",
     "tailwindcss": "^4.1.14",
+    "tsx": "^4.23.1",
     "typescript": "~5.8.3",
     "vite": "^7.1.7"
   }
