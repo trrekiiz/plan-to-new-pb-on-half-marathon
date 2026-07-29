@@ -9,7 +9,7 @@ import {
   responseForError,
   safeInternalReturnPath,
   stravaAuthorizeUrl,
-} from "../_lib/strava";
+} from "../_lib/strava.js";
 
 type ConnectBody = {
   redirectPath?: unknown;

@@ -20,7 +20,7 @@ import {
   upsertStravaActivity,
   type StravaServerConfiguration,
   type StravaWebhookEvent,
-} from "../_lib/strava";
+} from "../_lib/strava.js";
 
 const MAX_WEBHOOK_BODY_BYTES = 64 * 1024;
 const WEBHOOK_LEASE_MS = 2 * 60 * 1000;

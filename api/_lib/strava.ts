@@ -11,14 +11,14 @@ import type { ActivitySummary, ActivityThresholds } from "../../src/types/activi
 import {
   finiteNumber,
   parseDate,
-} from "./activity-summary";
+} from "./activity-summary.js";
 import {
   summarizeStravaActivity,
   type StravaActivityStreams,
   type StravaDetailedActivity,
   type StravaLap,
   type StravaStream,
-} from "./strava-activity";
+} from "./strava-activity.js";
 
 const STRAVA_AUTHORIZE_URL = "https://www.strava.com/oauth/authorize";
 const STRAVA_TOKEN_URL = "https://www.strava.com/api/v3/oauth/token";

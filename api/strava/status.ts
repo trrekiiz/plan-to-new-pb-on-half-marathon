@@ -3,7 +3,7 @@ import {
   jsonResponse,
   loadStravaConfiguration,
   responseForError,
-} from "../_lib/strava";
+} from "../_lib/strava.js";
 
 function firstRow(value: unknown) {
   if (Array.isArray(value)) {

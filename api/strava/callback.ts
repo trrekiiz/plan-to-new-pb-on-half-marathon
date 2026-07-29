@@ -12,7 +12,7 @@ import {
   redirectWithStravaResult,
   responseForError,
   safeErrorMessage,
-} from "../_lib/strava";
+} from "../_lib/strava.js";
 
 type OAuthStateRow = {
   user_id: string;

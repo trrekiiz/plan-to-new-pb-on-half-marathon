@@ -19,7 +19,7 @@ import {
   type StravaConnectionRow,
   type StravaSyncResult,
   upsertStravaActivity,
-} from "../_lib/strava";
+} from "../_lib/strava.js";
 
 async function optionalSyncBody(request: Request) {
   const text = await request.text();

@@ -6,7 +6,7 @@ import {
   loadStravaConfiguration,
   responseForError,
   revokeStravaToken,
-} from "../_lib/strava";
+} from "../_lib/strava.js";
 
 async function handleDisconnect(request: Request) {
   const configuration = loadStravaConfiguration();

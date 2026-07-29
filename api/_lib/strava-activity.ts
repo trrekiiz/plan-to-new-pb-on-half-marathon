@@ -16,7 +16,7 @@ import {
   summarizeActivity,
   type RawActivity,
   type RawActivitySample,
-} from "./activity-summary";
+} from "./activity-summary.js";
 
 export const STRAVA_CONVERTER_VERSION = "strava-activity-v1" as const;
 export const STRAVA_FIT_ONLY_DATA_WARNING =
