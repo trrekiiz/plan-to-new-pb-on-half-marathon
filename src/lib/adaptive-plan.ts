@@ -151,6 +151,30 @@ function reducedPrescription(
   };
 }
 
+function postHighLoadLongPrescription(before: SessionPrescription): SessionPrescription {
+  const reduced = reducedPrescription(before, -15);
+  const cappedDuration = reduced.durationMinutes === null
+    ? null
+    : Math.min(reduced.durationMinutes, 60);
+  const cappedRange = reduced.durationRangeMinutes
+    ? (() => {
+        const upper = Math.min(reduced.durationRangeMinutes[1], 60);
+        const lower = Math.min(
+          reduced.durationRangeMinutes[0],
+          Math.max(30, upper - 15),
+        );
+        return [Math.min(lower, upper), upper] as [number, number];
+      })()
+    : null;
+  return {
+    ...reduced,
+    durationMinutes: cappedDuration,
+    durationRangeMinutes: cappedRange,
+    rpeRange: [2, 3],
+    execution: "optional",
+  };
+}
+
 function skippedPrescription(before: SessionPrescription): SessionPrescription {
   return {
     ...clonePrescription(before),
@@ -466,6 +490,7 @@ export function buildAdaptivePlanProposal(options: BuildAdaptivePlanOptions): Ad
       return gap > 0 && gap <= 2;
     });
     if (target) {
+      const targetGap = differenceInIsoDateDays(activityDate, target.plannedFor);
       const aboveEasy = highLoad.summary.analysis.aboveEasyHeartRatePercent ?? 0;
       const coverage = heartRateCoverage(highLoad);
       const aboveEasySignal = coverage >= 0.6 && aboveEasy >= 25;
@@ -481,12 +506,15 @@ export function buildAdaptivePlanProposal(options: BuildAdaptivePlanOptions): Ad
           activityDate,
         },
       };
-      const deintensify = target.kind === "quality";
+      const recoveryLong = target.kind === "long" && targetGap === 1;
+      const deintensify = target.kind === "quality" || recoveryLong;
       upsertChange(
         changes,
         target,
         deintensify ? "deintensify" : "reduce",
-        reducedPrescription(target.prescription, -15, deintensify),
+        recoveryLong
+          ? postHighLoadLongPrescription(target.prescription)
+          : reducedPrescription(target.prescription, -15, deintensify),
         reason,
       );
       globalReasons.push(reason);

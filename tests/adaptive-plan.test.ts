@@ -85,7 +85,7 @@ function activity({
 }: {
   id: string;
   date: string;
-  linkedKind?: "easy" | "long" | "quality";
+  linkedKind?: "easy" | "long" | "quality" | "hyrox";
   edwardsLoad?: number;
   easyPercent?: number;
   aboveEasyPercent?: number;
@@ -188,6 +188,37 @@ test("high-load FIT data reduces the next mutable run and never rewrites past se
   const applied = applyAdaptivePlan(sessions, proposal);
   assert.equal(applied.find((session) => session.id === "2026-07-29:easy")?.adaptation?.decision, "reduce");
   assert.equal(applied.find((session) => session.id === "2026-07-28:easy")?.adaptation, undefined);
+});
+
+test("a high-load Saturday caps the conditional Sunday long run at recovery volume", () => {
+  const sessions = buildWeekSessions({
+    weekStart: "2026-11-02",
+    hyroxDay: "sat",
+    easyHrLow: 156,
+    easyHrHigh: 168,
+  });
+  const proposal = buildAdaptivePlanProposal({
+    sessions,
+    activities: [activity({
+      id: "high-load-hyrox",
+      date: "2026-11-07",
+      linkedKind: "hyrox",
+      edwardsLoad: 260,
+      aboveEasyPercent: 55,
+    })],
+    checkIns: {},
+    readinessHistory: [],
+    metrics,
+    today: "2026-11-08",
+  });
+
+  assert.equal(proposal.changes.length, 1);
+  assert.equal(proposal.changes[0].sessionId, "2026-11-08:long");
+  assert.equal(proposal.changes[0].decision, "deintensify");
+  assert.equal(proposal.changes[0].after.durationMinutes, 60);
+  assert.deepEqual(proposal.changes[0].after.durationRangeMinutes, [45, 60]);
+  assert.deepEqual(proposal.changes[0].after.rpeRange, [2, 3]);
+  assert.equal(proposal.changes[0].after.execution, "optional");
 });
 
 test("above-Easy percentage is ignored when heart-rate coverage is too sparse", () => {

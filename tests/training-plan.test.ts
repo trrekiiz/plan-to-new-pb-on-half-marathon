@@ -91,7 +91,7 @@ describe("weekly training plan", () => {
     assert.equal(postRaceWeek.every((session) => session.kind === "rest"), true);
   });
 
-  it("keeps three required runs and makes Wednesday recovery optional", () => {
+  it("keeps Tuesday and Friday required while making post-HYROX long and Wednesday conditional", () => {
     const sessions = buildWeekSessions({
       weekStart: "2026-09-14",
       hyroxDay: "sat",
@@ -104,24 +104,25 @@ describe("weekly training plan", () => {
       [
         { plannedFor: "2026-09-15", kind: "quality" },
         { plannedFor: "2026-09-18", kind: "easy" },
-        { plannedFor: "2026-09-20", kind: "long" },
       ],
     );
     assert.equal(sessionOn(sessions, "2026-09-16").prescription.execution, "optional");
+    assert.equal(sessionOn(sessions, "2026-09-20").prescription.execution, "optional");
     assert.equal(sessionOn(sessions, "2026-09-19").kind, "hyrox");
     assert.deepEqual(sessionOn(sessions, "2026-09-18").prescription.heartRateRange, [156, 168]);
     assert.deepEqual(sessionOn(sessions, "2026-09-20").prescription.heartRateRange, [156, 168]);
   });
 
-  it("preserves the three-run load and never places quality on Friday before Saturday HYROX", () => {
+  it("keeps the post-HYROX long conditional and never places quality on Friday", () => {
     const raceWeeks = new Set(["2026-10-19", "2026-11-23", "2026-12-14"]);
     let weekStart: IsoDate = "2026-07-20";
 
     for (let week = 0; week < 22; week += 1) {
       const sessions = buildWeekSessions({ weekStart, hyroxDay: "sat" });
       if (!raceWeeks.has(weekStart)) {
-        assert.equal(requiredRuns(sessions).length, 3, `required run count in ${weekStart}`);
+        assert.equal(requiredRuns(sessions).length, 2, `required run count in ${weekStart}`);
         assert.equal(sessions[2].prescription.execution, "optional", `Wednesday in ${weekStart}`);
+        assert.equal(sessions[6].prescription.execution, "optional", `Sunday long in ${weekStart}`);
         assert.notEqual(sessions[4].kind, "quality", `Friday quality in ${weekStart}`);
         assert.ok(
           sessions.filter((session) => session.kind === "quality").length <= 1,
@@ -188,7 +189,7 @@ describe("weekly training plan", () => {
       "2026-11-09",
       "2026-11-16",
     ] as const;
-    const weeks = starts.map((weekStart) => buildWeekSessions({ weekStart, hyroxDay: "sat" }));
+    const weeks = starts.map((weekStart) => buildWeekSessions({ weekStart, hyroxDay: "sun" }));
 
     assert.deepEqual(
       weeks.map((sessions) => sessions[1].title),
@@ -200,12 +201,12 @@ describe("weekly training plan", () => {
       ],
     );
     assert.deepEqual(
-      weeks.map((sessions) => sessions[6].prescription.durationMinutes),
+      weeks.map((sessions) => sessions[5].prescription.durationMinutes),
       [90, 100, 110, 95],
     );
     assert.equal(weeks.every((sessions) => sessions[4].kind === "easy"), true);
-    assert.equal(weeks.every((sessions) => sessions[6].detail.includes("เจล")), true);
-    assert.equal(weeks.every((sessions) => sessions[5].prescription.rpeRange?.[1] === 8), true);
+    assert.equal(weeks.every((sessions) => sessions[5].detail.includes("เจล")), true);
+    assert.equal(weeks.every((sessions) => sessions[6].prescription.rpeRange?.[1] === 8), true);
   });
 
   it("moves the long run with HYROX and keeps the adjacent Friday aerobic", () => {
@@ -226,8 +227,10 @@ describe("weekly training plan", () => {
       [sundayHyrox[5].kind, sundayHyrox[6].kind],
       ["long", "hyrox"],
     );
-    assert.deepEqual(saturdayHyrox[6].prescription.durationRangeMinutes, [90, 100]);
+    assert.deepEqual(saturdayHyrox[6].prescription.durationRangeMinutes, [80, 90]);
+    assert.equal(saturdayHyrox[6].prescription.execution, "optional");
     assert.deepEqual(sundayHyrox[5].prescription.durationRangeMinutes, [95, 100]);
+    assert.equal(sundayHyrox[5].prescription.execution, "scheduled");
     assert.equal(saturdayHyrox[4].kind, "easy");
     assert.equal(sundayHyrox[4].kind, "easy");
     assert.match(sundayHyrox[6].detail, /ไม่ไล่ session max/);

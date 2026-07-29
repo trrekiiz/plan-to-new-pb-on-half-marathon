@@ -756,7 +756,11 @@ function App() {
   const completedRuns = useMemo(
     () => sessions
       .filter((session) => ["easy", "long", "quality", "race"].includes(session.kind))
-      .filter((session) => session.prescription.execution === "scheduled")
+      .filter(
+        (session) =>
+          session.prescription.execution === "scheduled"
+          || (session.kind === "long" && session.prescription.execution === "optional"),
+      )
       .filter((session) => completedSessionIds.has(session.id))
       .length,
     [completedSessionIds, sessions],
@@ -765,7 +769,10 @@ function App() {
     () => sessions.filter(
       (session) =>
         ["easy", "long", "quality", "race"].includes(session.kind)
-        && session.prescription.execution === "scheduled",
+        && (
+          session.prescription.execution === "scheduled"
+          || (session.kind === "long" && session.prescription.execution === "optional")
+        ),
     ).length,
     [sessions],
   );
@@ -791,7 +798,6 @@ function App() {
         confidence: activity.matchConfidence,
         reason: "วันที่ ชนิดกิจกรรม เวลา และ effort ตรงกับ prescription เดียวในตาราง",
       }).catch((error) => {
-        autoLinkAttemptedRef.current.delete(activity.id);
         reportSaveError(error);
       });
     });
@@ -1497,7 +1503,7 @@ function TodayView({
               </div>
               <p className="mt-2 text-xs text-sheet/40" aria-live="polite">{currentRating ? "บันทึกแล้ว · กดซ้ำเพื่อยกเลิกหรือเลือกใหม่" : "Feedback จะปรับเฉพาะ preference ไม่ข้าม Safety Rules"}</p>
             </div>
-            <p className="mt-5 text-sm text-sheet/60">งานวิ่งหลักสำเร็จ {completedRuns}/{weeklyRunGoal} ครั้ง</p>
+            <p className="mt-5 text-sm text-sheet/60">งานวิ่งเป้าหมายสำเร็จ {completedRuns}/{weeklyRunGoal} ครั้ง</p>
             <div
               className="mt-3 h-1.5 bg-sheet/20"
               role="progressbar"
@@ -2040,9 +2046,14 @@ function PlanView({
       ["easy", "long", "quality", "race"].includes(session.kind)
       && session.prescription.execution === "scheduled",
   ).length;
-  const optionalRunCount = sessions.filter(
+  const optionalRecoveryCount = sessions.filter(
     (session) =>
-      ["easy", "long", "quality"].includes(session.kind)
+      session.kind === "easy"
+      && session.prescription.execution === "optional",
+  ).length;
+  const conditionalLongCount = sessions.filter(
+    (session) =>
+      session.kind === "long"
       && session.prescription.execution === "optional",
   ).length;
   const plannedHyroxCount = sessions.filter((session) => session.kind === "hyrox").length;
@@ -2098,7 +2109,8 @@ function PlanView({
             <div><p className="font-display text-xs font-semibold uppercase tabular-nums text-ink/45">{weekLabel}</p><h3 className="mt-1 font-display text-2xl font-semibold">สัปดาห์นี้</h3></div>
             <p className="text-sm tabular-nums text-ink/55">
               วิ่งหลัก {plannedRunCount} ครั้ง
-              {optionalRunCount ? ` · Recovery optional ${optionalRunCount} ครั้ง` : ""}
+              {conditionalLongCount ? ` · Long conditional ${conditionalLongCount} ครั้ง` : ""}
+              {optionalRecoveryCount ? ` · Recovery optional ${optionalRecoveryCount} ครั้ง` : ""}
               {" · "}
               {plannedHyroxCount ? `HYROX ${plannedHyroxCount} ครั้ง` : "พัก HYROX"}
             </p>

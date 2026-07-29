@@ -497,9 +497,13 @@ export function buildWeekSessions(options: BuildWeekSessionsOptions): PlannedSes
 
   const returnWeek = phaseWeekIndex(weekStart, weekPhase);
   const longMinutes = phasePattern?.longMinutes ?? indexed([35, 40, 45, 50], returnWeek);
+  // Saturday HYROX is already a hard stimulus. Keep the next-morning long run
+  // conditional and capped; moving HYROX to Sunday retains the full Saturday
+  // phase prescription.
+  const prescribedLongMinutes = hyroxDay === "sat" ? Math.min(longMinutes, 90) : longMinutes;
   const longRange: [number, number] = hyroxDay === "sat"
-    ? [Math.max(30, longMinutes - 10), longMinutes]
-    : [Math.max(30, longMinutes - 5), longMinutes];
+    ? [Math.max(30, prescribedLongMinutes - 10), prescribedLongMinutes]
+    : [Math.max(30, prescribedLongMinutes - 5), prescribedLongMinutes];
   const longTitle = phasePattern?.longTitle ?? "Easy long";
   const longDetail = phasePattern?.longDetail ?? "easy ต่อเนื่อง · สร้างเวลาอยู่บนขาโดยไม่เร่ง";
   const longRpeRange: [number, number] = phasePattern?.longRpeRange ?? [2, 4];
@@ -525,11 +529,12 @@ export function buildWeekSessions(options: BuildWeekSessionsOptions): PlannedSes
           sunday,
           "long",
           longTitle,
-          `${longRange[0]}–${longRange[1]} นาที · ${longDetail} · เช็กขา 10 นาทีแรกหลัง HYROX${hrSuffix}`,
-          prescription("long", longMinutes, {
+          `${longRange[0]}–${longRange[1]} นาที · conditional · ${longDetail} · เช็กขา 10 นาทีแรกหลัง HYROX${hrSuffix}`,
+          prescription("long", prescribedLongMinutes, {
             durationRangeMinutes: longRange,
             heartRateRange: easyHeartRateRange,
             rpeRange: longRpeRange,
+            execution: "optional",
           }),
         ),
       ]
@@ -539,7 +544,7 @@ export function buildWeekSessions(options: BuildWeekSessionsOptions): PlannedSes
           "long",
           longTitle,
           `${longRange[0]}–${longRange[1]} นาที · ${longDetail} · ไม่เร่งเพื่อชดเชยระยะ${hrSuffix}`,
-          prescription("long", longMinutes, {
+          prescription("long", prescribedLongMinutes, {
             durationRangeMinutes: longRange,
             heartRateRange: easyHeartRateRange,
             rpeRange: longRpeRange,
