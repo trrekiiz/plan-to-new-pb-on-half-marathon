@@ -3,29 +3,45 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
-    "typecheck": "tsc -b --pretty false",
+    "build": "npm run build:activity-function && npm run typecheck && vite build",
+    "build:activity-function": "esbuild api/_lib/activity-handler.ts --bundle --minify --platform=node --format=esm --target=node22 --external:@supabase/supabase-js --outfile=api/activity/process.js",
+    "strava:webhook": "tsx scripts/register-strava-webhook.ts",
+    "test": "tsx --test tests/*.test.ts",
+    "typecheck": "npm run typecheck:app && npm run typecheck:api",
+    "typecheck:app": "tsc -b --pretty false",
+    "typecheck:api": "tsc -p tsconfig.api.json --pretty false",
     "preview": "vite preview"
   },
   "dependencies": {
+    "@garmin/fitsdk": "^21.208.0",
     "@radix-ui/react-alert-dialog": "^1.1.20",
     "@radix-ui/react-dialog": "^1.1.15",
     "@supabase/supabase-js": "^2.110.8",
+    "@vercel/functions": "^3.7.6",
+    "ai": "^7.0.34",
     "clsx": "^2.1.1",
+    "fast-xml-parser": "^5.10.1",
     "lucide-react": "^0.468.0",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",
     "sonner": "^2.0.7",
-    "tailwind-merge": "^3.3.1"
+    "tailwind-merge": "^3.3.1",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.14",
+    "@types/node": "^26.1.1",
     "@types/react": "^19.1.16",
     "@types/react-dom": "^19.1.9",
     "@vitejs/plugin-react": "^4.6.0",
+    "esbuild": "^0.28.1",
     "tailwindcss": "^4.1.14",
+    "tsx": "^4.23.1",
     "typescript": "~5.8.3",
     "vite": "^7.1.7"
   }

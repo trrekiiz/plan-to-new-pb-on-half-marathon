@@ -10,44 +10,92 @@ import {
   Clock3,
   Database,
   Dumbbell,
-  FileUp,
+  Flag,
   Footprints,
   Gauge,
   HeartPulse,
   LayoutDashboard,
+  Link2,
   LoaderCircle,
+  LockKeyhole,
   LogOut,
   Plus,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
   Sparkles,
-  Upload,
+  Sunrise,
+  TrendingUp,
+  Unplug,
+  UnlockKeyhole,
   UserRound,
   X,
   Zap,
 } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { ActivityCenter } from "./components/ActivityCenter";
+import { getReadinessSuggestion, MorningReadinessView } from "./components/MorningReadinessView";
 import { useTrainingCloud } from "./hooks/useTrainingCloud";
+import { getActivityFeedback } from "./lib/activity-feedback";
+import {
+  AUTO_ACTIVITY_MATCH_MIN_CONFIDENCE,
+  matchActivityToSession,
+} from "./lib/activity-matching";
+import {
+  appViewFromHref,
+  hrefForAppView,
+  hrefWithoutStravaCallback,
+  stravaCallbackFromHref,
+  type AppView,
+} from "./lib/app-route";
+import {
+  applyAdaptivePlan,
+  activityUsesCurrentThresholds,
+  buildAdaptivePlanProposal,
+  type AdaptivePlanProposal,
+  type AdaptivePlanStatus,
+  type AdaptiveSession,
+  type PersistedAdaptivePlan,
+} from "./lib/adaptive-plan";
+import {
+  addIsoDateDays,
+  differenceInIsoDateDays,
+  formatThaiDate,
+  formatThaiDateRange,
+  formatThaiWeekRange,
+  formatThaiWeekdayDate,
+  getRaceCountdowns,
+  getTrainingPhases,
+  isIsoDate,
+  millisecondsUntilBangkokDateChange,
+  startOfIsoWeek,
+  toBangkokIsoDate,
+  TRAINING_PLAN_START_DATE,
+  type IsoDate,
+  type TrainingPhase,
+} from "./lib/training-calendar";
+import { buildWeekSessions, getTodaySession, type SessionPrescription } from "./lib/training-plan";
 import { cn } from "./lib/utils";
+import { emptyReadinessDraft, type DailyReadiness } from "./types/readiness";
+import type { ActivityPlannedSession, ActivityRecord } from "./types/activity";
+import type {
+  StravaConnection,
+  StravaOperation,
+  StravaSyncResult,
+} from "./types/integrations";
 import type {
   AthleteMetrics,
   CheckIn,
   CoachRating,
   CoachRatingEvent,
   HyroxDay,
-  UploadRecord,
+  WorkoutKind,
 } from "./types/training";
 
-type View = "today" | "plan" | "upload" | "profile";
-type SessionKind = "rest" | "easy" | "hyrox" | "long";
-
-type Session = {
-  id: string;
-  day: string;
-  date: string;
-  title: string;
-  detail: string;
-  kind: SessionKind;
-};
+type View = AppView;
+type Session = AdaptiveSession;
+type SessionKind = Session["kind"];
 
 type CoachPreferenceModel = {
   feedbackCount: number;
@@ -71,6 +119,16 @@ type TrainingTargets = {
   };
 };
 
+type StravaAnalysisStats = {
+  analyzed: number;
+  runs: number;
+  workouts: number;
+  withHeartRate: number;
+  withPower: number;
+  runDistanceKm: number;
+  latestActivityDate: IsoDate | null;
+};
+
 const defaultMetrics: AthleteMetrics = {
   measuredAt: "2026-06-10",
   source: "Garmin Threshold",
@@ -82,51 +140,73 @@ const defaultMetrics: AthleteMetrics = {
   weightKg: 74,
 };
 
-const weekdaySessions: Session[] = [
-  { id: "mon", day: "จ.", date: "20", title: "Recovery buffer", detail: "กันไว้สำหรับวันที่งานหนัก", kind: "rest" },
-  { id: "tue", day: "อ.", date: "21", title: "Easy run", detail: "30 นาที · HR 155–168", kind: "easy" },
-  { id: "wed", day: "พ.", date: "22", title: "Recovery run", detail: "25 นาที · เบากว่าวันอังคาร", kind: "easy" },
-  { id: "thu", day: "พฤ.", date: "23", title: "Recovery buffer", detail: "พัก หรือ mobility 10 นาที", kind: "rest" },
-  { id: "fri", day: "ศ.", date: "24", title: "Easy run", detail: "35 นาที · RPE 2–3", kind: "easy" },
-];
-
-function getSessions(hyroxDay: HyroxDay, targets: TrainingTargets): Session[] {
-  const dynamicWeekdays = weekdaySessions.map((session) => {
-    if (session.id === "tue") return { ...session, detail: `30 นาที · HR ${targets.easyHrLow}–${targets.easyHrHigh}` };
-    if (session.id === "fri") return { ...session, detail: `35 นาที · HR ${targets.easyHrLow}–${targets.easyHrHigh} · RPE 2–3` };
-    return session;
-  });
-  const weekend: Session[] = hyroxDay === "sat"
-    ? [
-        { id: "sat", day: "ส.", date: "25", title: "HYROX", detail: "16:10 · คลาส 60 นาที · วันหนักหลัก", kind: "hyrox" },
-        { id: "sun", day: "อา.", date: "26", title: "Easy long · conditional", detail: "35–45 นาที · เช็กขา 10 นาทีแรกหลัง HYROX", kind: "long" },
-      ]
-    : [
-        { id: "sat", day: "ส.", date: "25", title: "Long easy", detail: "35–45 นาที · ไม่เร่งปิดงาน", kind: "long" },
-        { id: "sun", day: "อา.", date: "26", title: "HYROX", detail: "คลาส 60 นาที · ปรับโหลดตามขาจาก Long run", kind: "hyrox" },
-      ];
-  return [...dynamicWeekdays, ...weekend];
-}
-
-const races = [
-  { date: "25 ต.ค. 2026", days: 97, name: "Saucony 10K", distance: "10.6 กม.", role: "Benchmark", purpose: "ทดสอบความเร็ว 10K" },
-  { date: "28 พ.ย. 2026", days: 131, name: "Amazing Thailand Marathon Bangkok", distance: "Half Marathon", role: "Race B", purpose: "Dress rehearsal ก่อนสนามเป้าหมาย" },
-  { date: "20 ธ.ค. 2026", days: 153, name: "Bangsaen21", distance: "21.1 กม.", role: "Race A", purpose: "เป้าหมาย Sub‑2" },
-] as const;
-
 const navItems = [
   { id: "today" as const, label: "วันนี้", icon: LayoutDashboard },
+  { id: "readiness" as const, label: "เช็กเช้า", icon: Sunrise },
   { id: "plan" as const, label: "ตาราง", icon: CalendarDays },
-  { id: "upload" as const, label: "อัปโหลด", icon: Upload },
+  { id: "upload" as const, label: "กิจกรรม", icon: Activity },
   { id: "profile" as const, label: "โปรไฟล์", icon: UserRound },
 ];
 
 const sessionIcon: Record<SessionKind, typeof Activity> = {
   rest: Clock3,
   easy: Footprints,
+  quality: Zap,
   hyrox: Dumbbell,
   long: Activity,
+  race: Flag,
 };
+
+function useBangkokToday(): IsoDate {
+  const [today, setToday] = useState<IsoDate>(() => toBangkokIsoDate());
+
+  useEffect(() => {
+    let rolloverTimer = 0;
+
+    const refreshToday = () => {
+      const nextToday = toBangkokIsoDate();
+      setToday((current) => current === nextToday ? current : nextToday);
+    };
+    const armRollover = () => {
+      window.clearTimeout(rolloverTimer);
+      rolloverTimer = window.setTimeout(() => {
+        refreshToday();
+        armRollover();
+      }, millisecondsUntilBangkokDateChange() + 50);
+    };
+    const refreshAndRearm = () => {
+      refreshToday();
+      armRollover();
+    };
+    const handleVisibilityChange = () => {
+      if (!document.hidden) refreshAndRearm();
+    };
+
+    armRollover();
+    window.addEventListener("focus", refreshAndRearm);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      window.clearTimeout(rolloverTimer);
+      window.removeEventListener("focus", refreshAndRearm);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, []);
+
+  return today;
+}
+
+function bangkokNoon(isoDate: IsoDate) {
+  return new Date(`${isoDate}T12:00:00+07:00`);
+}
+
+function getPhaseWeekLabel(today: IsoDate, phase: TrainingPhase | null) {
+  if (!phase) return "นอกช่วงแผน · ตรวจตารางก่อนซ้อม";
+  const phaseWeekStart = startOfIsoWeek(phase.startDate);
+  const currentWeekStart = startOfIsoWeek(today);
+  const weekNumber = Math.floor(differenceInIsoDateDays(phaseWeekStart, currentWeekStart) / 7) + 1;
+  return `${phase.title} · week ${String(Math.max(1, weekNumber)).padStart(2, "0")}`;
+}
 
 function formatPace(totalSeconds: number) {
   const rounded = Math.round(totalSeconds);
@@ -226,52 +306,243 @@ function getCoachPreferenceModel(events: CoachRatingEvent[]): CoachPreferenceMod
   };
 }
 
-function getLocalCoachFeedback(checkIns: Record<string, CheckIn>, sessions: Session[], preference: CoachPreferenceModel) {
-  const orderedSessions = sessions
-    .map((session) => ({ session, checkIn: checkIns[session.id] }))
-    .filter((entry): entry is { session: Session; checkIn: CheckIn } => Boolean(entry.checkIn));
-  const ordered = orderedSessions.map((entry) => entry.checkIn);
+function morningCoachFeedback(readiness: DailyReadiness, preferenceNote: string) {
+  const suggestion = getReadinessSuggestion(readiness);
+  const score = readiness.readinessScore === null ? "ยังไม่มีคะแนน" : `Readiness ${readiness.readinessScore}/100`;
+  return {
+    recommendationId: `morning:${readiness.readinessDate}:${readiness.confirmedAt}`,
+    title: suggestion.title,
+    body: `${suggestion.body} สัญญาณเช้า: ${suggestion.reasons.join(" · ")}`,
+    action: suggestion.action,
+    pace: score,
+    confidence: readiness.readinessScore === null ? 76 : 92,
+    preferenceNote: `Morning check · ${preferenceNote}`,
+    safetyLock: suggestion.level === "hold",
+  };
+}
+
+function sessionKindFromId(sessionId: string | null | undefined): WorkoutKind | null {
+  const kind = sessionId?.split(":").at(-1);
+  return kind && ["rest", "easy", "quality", "hyrox", "long", "race"].includes(kind)
+    ? kind as WorkoutKind
+    : null;
+}
+
+function effectiveActivitySessionId(activity: ActivityRecord) {
+  if (activity.linkedSessionId) return activity.linkedSessionId;
+  return (activity.matchConfidence ?? 0) >= 95 ? activity.suggestedSessionId ?? null : null;
+}
+
+function isDuplicateActivity(activity: ActivityRecord) {
+  return Boolean(
+    (activity as ActivityRecord & { duplicateOfFileId?: string | null }).duplicateOfFileId,
+  );
+}
+
+function attachActivityInsights(
+  uploads: readonly ActivityRecord[],
+  sessions: readonly Session[],
+  metrics: AthleteMetrics,
+): ActivityRecord[] {
+  return uploads.map((activity) => {
+    if (activity.status !== "ready" || !activity.summary || isDuplicateActivity(activity)) {
+      return activity;
+    }
+
+    const match = activity.linkedSessionId || activity.autoMatchDismissedAt
+      ? null
+      : matchActivityToSession(activity, sessions);
+    const suggestion = match?.session ?? null;
+    const matchConfidence = activity.linkedSessionId
+      ? activity.matchConfidence
+      : match?.confidence ?? null;
+    const effectiveSessionId = activity.linkedSessionId
+      ?? (
+        typeof matchConfidence === "number"
+        && matchConfidence >= AUTO_ACTIVITY_MATCH_MIN_CONFIDENCE
+        ? suggestion?.id ?? null
+        : null
+      );
+    const matchedSession = sessions.find((session) => session.id === effectiveSessionId);
+    const feedbackKind = matchedSession?.adaptation?.decision === "deintensify"
+      ? "easy"
+      : matchedSession?.kind ?? sessionKindFromId(effectiveSessionId);
+    const feedback = activityUsesCurrentThresholds(activity, metrics)
+      ? getActivityFeedback(activity.summary, feedbackKind)
+      : null;
+
+    return {
+      ...activity,
+      feedback,
+      suggestedSessionId: suggestion?.id ?? null,
+      matchConfidence,
+      matchReason: activity.linkedSessionId
+        ? activity.matchReason
+        : match?.reason ?? null,
+    };
+  });
+}
+
+type ActivitySessionWindowOptions = {
+  today: IsoDate;
+  hyroxDay: HyroxDay;
+  hyroxDaysByWeek?: Readonly<Record<string, HyroxDay>>;
+  easyHrLow: number;
+  easyHrHigh: number;
+};
+
+/**
+ * Activity matching needs the plan that existed on the activity date, not
+ * only the seven cards currently visible in the plan view. Include the
+ * current week so proposal matching can use the same deterministic builder.
+ */
+export function buildActivitySessionWindow({
+  today,
+  hyroxDay,
+  hyroxDaysByWeek,
+  easyHrLow,
+  easyHrHigh,
+}: ActivitySessionWindowOptions): AdaptiveSession[] {
+  if (today < TRAINING_PLAN_START_DATE) return [];
+  const historyStart = TRAINING_PLAN_START_DATE;
+  const firstWeekStart = startOfIsoWeek(historyStart);
+  const currentWeekStart = startOfIsoWeek(today);
+  const sessions: AdaptiveSession[] = [];
+
+  for (
+    let weekStart = firstWeekStart;
+    weekStart <= currentWeekStart;
+    weekStart = addIsoDateDays(weekStart, 7)
+  ) {
+    sessions.push(...buildWeekSessions({
+      weekStart,
+      hyroxDay: weekStart === currentWeekStart
+        ? hyroxDay
+        : hyroxDaysByWeek?.[weekStart] ?? "sat",
+      easyHrLow,
+      easyHrHigh,
+    }));
+  }
+
+  return sessions.filter((session) => session.plannedFor >= historyStart);
+}
+
+/**
+ * Accepted adaptations belong only to the live week. Replace every current
+ * calendar slot (rather than merging by workout kind) so matching and manual
+ * selection never show a stale base prescription beside an adapted one.
+ */
+export function replaceCurrentWeekActivitySessions(
+  activityWindow: readonly AdaptiveSession[],
+  currentSessions: readonly AdaptiveSession[],
+): AdaptiveSession[] {
+  const currentDates = new Set(currentSessions.map((session) => session.plannedFor));
+  return [
+    ...activityWindow.filter((session) => !currentDates.has(session.plannedFor)),
+    ...currentSessions,
+  ].sort((left, right) => left.plannedFor.localeCompare(right.plannedFor));
+}
+
+type ActivityActuals = {
+  minutes: string;
+  distanceKm: string;
+};
+
+function getActivityActualsBySession(activities: readonly ActivityRecord[]) {
+  const totals = new Map<string, { seconds: number; distanceMeters: number }>();
+
+  activities.forEach((activity) => {
+    if (
+      activity.status !== "ready"
+      || !activity.summary
+      || !activity.linkedSessionId
+      || isDuplicateActivity(activity)
+    ) {
+      return;
+    }
+    const current = totals.get(activity.linkedSessionId) ?? { seconds: 0, distanceMeters: 0 };
+    current.seconds += activity.summary.movingSeconds ?? activity.summary.durationSeconds;
+    current.distanceMeters += activity.summary.distanceMeters;
+    totals.set(activity.linkedSessionId, current);
+  });
+
+  return new Map(
+    [...totals].map(([sessionId, total]) => [
+      sessionId,
+      {
+        minutes: String(Math.max(1, Math.round(total.seconds / 60))),
+        distanceKm: (total.distanceMeters / 1000).toFixed(2),
+      },
+    ]),
+  );
+}
+
+function getLocalCoachFeedback(
+  checkIns: Record<string, CheckIn>,
+  preference: CoachPreferenceModel,
+  morningReadiness: DailyReadiness | null,
+  activities: readonly ActivityRecord[],
+  today: IsoDate,
+) {
+  const ordered = Object.values(checkIns)
+    .filter((checkIn) => checkIn.workoutKind !== "rest")
+    .filter((checkIn) => {
+      const age = differenceInIsoDateDays(checkIn.plannedFor, today);
+      return age >= 0 && age <= 14;
+    })
+    .sort((left, right) => {
+      const leftTime = left.completedAt || `${left.plannedFor}T00:00:00.000Z`;
+      const rightTime = right.completedAt || `${right.plannedFor}T00:00:00.000Z`;
+      return leftTime.localeCompare(rightTime);
+    });
   const latest = ordered[ordered.length - 1];
+  const analyzedActivities = activities
+    .filter((activity) => activity.status === "ready" && activity.summary && !isDuplicateActivity(activity))
+    .sort((left, right) => left.summary!.startTime.localeCompare(right.summary!.startTime));
+  const latestActivity = analyzedActivities.at(-1);
+  const latestActivityFeedback = latestActivity?.feedback
+    ?? (latestActivity?.summary
+      ? getActivityFeedback(
+        latestActivity.summary,
+        sessionKindFromId(effectiveActivitySessionId(latestActivity)),
+      )
+      : null);
   const recommendationId = latest?.completedAt
     ? `coach:${latest.sessionId}:${latest.completedAt}`
     : latest
       ? `coach:${latest.sessionId}:draft`
       : "coach:initial:v1";
   const learnedConfidence = Math.min(18, preference.feedbackCount * 3);
-  const dataConfidence = Math.min(18, ordered.length * 5);
+  const dataConfidence = Math.min(18, ordered.length * 5 + analyzedActivities.length * 2);
   const preferenceNote = preference.feedbackCount
-    ? `${preference.feedbackCount} feedback · ${preference.label}`
-    : "ยังไม่มี preference feedback";
-
-  if (ordered.length === 0) {
-    return {
-      recommendationId,
-      title: "รอ baseline ครั้งแรก",
-      body: "หลังวิ่งให้ใส่เวลา ระยะ RPE การนอน และอาการล้า ระบบจะเริ่มปรับงานครั้งถัดไปโดยไม่ต้องใช้ API",
-      action: "เป้าหมายแรก: Easy run 30 นาที",
-      pace: "ยังไม่กำหนดเพซ",
-      confidence: 42 + learnedConfidence,
-      preferenceNote,
-      safetyLock: false,
-    };
-  }
-
-  const sleep = Number(latest.sleep || 0);
-  const paceSamples = orderedSessions
-    .filter((entry) => entry.session.kind === "easy" || entry.session.kind === "long")
-    .map(({ checkIn: entry }) => {
+      ? `${preference.feedbackCount} feedback · ${preference.label}`
+      : "ยังไม่มี preference feedback";
+  const morningSuggestion = morningReadiness ? getReadinessSuggestion(morningReadiness) : null;
+  const sleep = Number(latest?.sleep || 0);
+  const subjectivePaceSamples = ordered
+    .filter((entry) => entry.workoutKind === "easy" || entry.workoutKind === "long")
+    .map((entry) => {
       const minutes = Number(entry.actualMinutes || 0);
       const distance = Number(entry.distanceKm || 0);
       return minutes > 0 && distance > 0 && entry.rpe <= 5 && !entry.pain ? (minutes * 60) / distance : null;
     })
     .filter((pace): pace is number => pace !== null && Number.isFinite(pace));
+  const objectivePaceSamples = analyzedActivities
+    .filter((activity) => {
+      const kind = sessionKindFromId(effectiveActivitySessionId(activity));
+      return (kind === "easy" || kind === "long")
+        && activity.feedback?.level === "on_target";
+    })
+    .map((activity) => activity.summary?.averagePaceSecondsPerKm ?? null)
+    .filter((pace): pace is number => pace !== null && Number.isFinite(pace) && pace > 0);
+  const paceSamples = [...subjectivePaceSamples, ...objectivePaceSamples];
   const sortedPaces = [...paceSamples].sort((a, b) => a - b);
   const observedPace = sortedPaces.length ? sortedPaces[Math.floor(sortedPaces.length / 2)] : null;
   const pace = observedPace
-    ? `Easy pace ที่สังเกตได้ ${formatPace(observedPace)}/กม. (${paceSamples.length}/3 samples)`
+    ? `Easy pace ที่สังเกตได้ ${formatPace(observedPace)}/กม. (${paceSamples.length} samples)`
     : "ใส่เวลาและระยะเพื่อเรียนรู้เพซจริง";
 
-  if (latest.pain) {
+  if (latest?.pain) {
     return {
       recommendationId,
       title: "พักการเพิ่มโหลด",
@@ -284,7 +555,11 @@ function getLocalCoachFeedback(checkIns: Record<string, CheckIn>, sessions: Sess
     };
   }
 
-  if (latest.rpe >= 7 || latest.soreness >= 3 || (sleep > 0 && sleep < 6)) {
+  if (morningReadiness && morningSuggestion?.level === "hold") {
+    return morningCoachFeedback(morningReadiness, preferenceNote);
+  }
+
+  if (latest && (latest.rpe >= 7 || latest.soreness >= 3 || (sleep > 0 && sleep < 6))) {
     const reduction = Math.round(clamp(20 - preference.intensityBias * 40, 15, 25));
     return {
       recommendationId,
@@ -293,6 +568,65 @@ function getLocalCoachFeedback(checkIns: Record<string, CheckIn>, sessions: Sess
       action: `ลดเวลาวิ่ง ${reduction}% และคง Easy effort`,
       pace,
       confidence: Math.min(92, 68 + dataConfidence + learnedConfidence),
+      preferenceNote,
+      safetyLock: false,
+    };
+  }
+
+  if (morningReadiness && morningSuggestion?.level !== "go") {
+    return morningCoachFeedback(morningReadiness, preferenceNote);
+  }
+
+  const latestSubjectiveTime = latest
+    ? Date.parse(latest.completedAt || `${latest.plannedFor}T23:59:59+07:00`)
+    : Number.NEGATIVE_INFINITY;
+  const latestObjectiveTime = latestActivity?.summary
+    ? Date.parse(latestActivity.summary.startTime)
+    : Number.NEGATIVE_INFINITY;
+  const latestActivityAgeMs = Date.now() - latestObjectiveTime;
+  const latestActivityIsFresh = latestActivityAgeMs >= -12 * 60 * 60 * 1000
+    && latestActivityAgeMs <= 4 * 24 * 60 * 60 * 1000;
+  const latestActivityMatchesCheckIn = Boolean(
+    latest && latestActivity?.linkedSessionId === latest.sessionId,
+  );
+  if (
+    latestActivity
+    && latestActivityFeedback
+    && latestActivityIsFresh
+    && (latestObjectiveTime >= latestSubjectiveTime || latestActivityMatchesCheckIn)
+  ) {
+    return {
+      recommendationId: `activity:${latestActivity.id}:${latestActivity.processedAt ?? latestActivity.summary!.startTime}`,
+      title: latestActivityFeedback.title,
+      body: latestActivityFeedback.body,
+      action: latestActivityFeedback.action,
+      pace,
+      confidence: latestActivityFeedback.confidence,
+      preferenceNote: `Activity analysis · ${latestActivityFeedback.label} · ${preferenceNote}`,
+      safetyLock: false,
+    };
+  }
+
+  if (ordered.length === 0) {
+    if (analyzedActivities.length > 0) {
+      return {
+        recommendationId: `coach:objective-baseline:${latestActivity?.id ?? analyzedActivities.length}`,
+        title: "มี Objective baseline แล้ว",
+        body: `อ่านกิจกรรมสำเร็จ ${analyzedActivities.length} ครั้ง ระบบใช้ pace, HR และ load ได้แล้ว แต่ยังต้องมี RPE/pain เพื่อรู้ว่าร่างกายรับงานอย่างไร`,
+        action: "กรอก post-session check-in หลังการซ้อมครั้งถัดไป",
+        pace,
+        confidence: Math.min(78, 54 + dataConfidence + learnedConfidence),
+        preferenceNote: `Activity data ${analyzedActivities.length} ครั้ง · ${preferenceNote}`,
+        safetyLock: false,
+      };
+    }
+    return {
+      recommendationId,
+      title: "รอ baseline ครั้งแรก",
+      body: "หลังวิ่งให้ใส่เวลา ระยะ RPE การนอน และอาการล้า ระบบจะเริ่มปรับงานครั้งถัดไปโดยไม่ต้องใช้ API",
+      action: "เป้าหมายแรก: Easy run 30 นาที",
+      pace,
+      confidence: 42 + learnedConfidence,
       preferenceNote,
       safetyLock: false,
     };
@@ -317,7 +651,7 @@ function getLocalCoachFeedback(checkIns: Record<string, CheckIn>, sessions: Sess
   return {
     recommendationId,
     title: "ตอบสนองได้ดี",
-    body: "สาม session ล่าสุดไม่พบสัญญาณที่ต้องลดโหลด แต่ช่วง Return to Run ยังเน้นความต่อเนื่องก่อนความเร็ว",
+    body: "สาม session ล่าสุดไม่พบสัญญาณที่ต้องลดโหลด แต่ระบบยังเน้นความต่อเนื่องก่อนเพิ่มความเร็ว",
     action: progressionAction,
     pace,
     confidence: Math.min(92, 60 + dataConfidence + learnedConfidence),
@@ -327,24 +661,332 @@ function getLocalCoachFeedback(checkIns: Record<string, CheckIn>, sessions: Sess
 }
 
 function App() {
-  const [view, setView] = useState<View>("today");
-  const cloud = useTrainingCloud(defaultMetrics);
+  const [view, setView] = useState<View>(() => appViewFromHref(window.location.href));
+  const autoLinkAttemptedRef = useRef(new Set<string>());
+  const autoLinkRetryCountRef = useRef(new Map<string, number>());
+  const [autoLinkRetryVersion, setAutoLinkRetryVersion] = useState(0);
+  const stravaCallbackHandledRef = useRef(false);
+  const today = useBangkokToday();
+  const currentWeekStart = startOfIsoWeek(today);
+  const calendarNow = useMemo(() => bangkokNoon(today), [today]);
+  const cloud = useTrainingCloud(defaultMetrics, currentWeekStart);
   const { checkIns, uploads, hyroxDay, metrics, coachRatings } = cloud;
+  const todayReadiness = cloud.readinessHistory.find(
+    (entry) => entry.readinessDate === today,
+  ) || null;
   const targets = useMemo(() => getTrainingTargets(metrics), [metrics]);
-  const sessions = useMemo(() => getSessions(hyroxDay, targets), [hyroxDay, targets]);
+  const baseSessions = useMemo(() => buildWeekSessions({
+    weekStart: currentWeekStart,
+    hyroxDay,
+    easyHrLow: targets.easyHrLow,
+    easyHrHigh: targets.easyHrHigh,
+  }), [currentWeekStart, hyroxDay, targets.easyHrHigh, targets.easyHrLow]);
+  const baseActivitySessions = useMemo(() => buildActivitySessionWindow({
+    today,
+    hyroxDay,
+    hyroxDaysByWeek: cloud.hyroxDaysByWeek,
+    easyHrLow: targets.easyHrLow,
+    easyHrHigh: targets.easyHrHigh,
+  }), [
+    cloud.hyroxDaysByWeek,
+    hyroxDay,
+    targets.easyHrHigh,
+    targets.easyHrLow,
+    today,
+  ]);
+  const proposalActivities = useMemo(
+    () => attachActivityInsights(uploads as ActivityRecord[], baseActivitySessions, metrics),
+    [baseActivitySessions, metrics, uploads],
+  );
+  const adaptiveProposal = useMemo(() => buildAdaptivePlanProposal({
+    sessions: baseSessions,
+    activities: proposalActivities,
+    checkIns,
+    readinessHistory: cloud.readinessHistory,
+    metrics,
+    today,
+    lockedSessionIds: cloud.lockedSessionIds,
+  }), [
+    baseSessions,
+    checkIns,
+    cloud.lockedSessionIds,
+    cloud.readinessHistory,
+    metrics,
+    proposalActivities,
+    today,
+  ]);
+  const adaptiveDecision = useMemo(
+    () => cloud.adaptivePlans.find(
+      (plan) => plan.proposal.recommendationKey === adaptiveProposal.recommendationKey,
+    ) ?? null,
+    [adaptiveProposal.recommendationKey, cloud.adaptivePlans],
+  );
+  const latestPlanMutation = useMemo(
+    () => [...cloud.adaptivePlans]
+      .filter((plan) => plan.status === "accepted" || plan.status === "reverted")
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0] ?? null,
+    [cloud.adaptivePlans],
+  );
+  const activeAcceptedPlan = latestPlanMutation?.status === "accepted"
+    && latestPlanMutation.proposal.weekStart === currentWeekStart
+    && latestPlanMutation.proposal.baseFingerprint === adaptiveProposal.baseFingerprint
+    && latestPlanMutation.proposal.changes.some((change) => change.plannedFor >= today)
+    ? latestPlanMutation
+    : null;
+  const activeMatchesCurrentProposal = activeAcceptedPlan?.proposal.recommendationKey
+    === adaptiveProposal.recommendationKey;
+  const retainAcceptedRevision = Boolean(
+    activeAcceptedPlan
+    && (
+      activeMatchesCurrentProposal
+      || !adaptiveProposal.actionable
+      || (
+        adaptiveDecision?.status === "dismissed"
+        && !adaptiveProposal.safetyLocked
+      )
+    )
+    && adaptiveDecision?.status !== "reverted",
+  );
+  const acceptedProposal = retainAcceptedRevision ? activeAcceptedPlan?.proposal ?? null : null;
+  const showActiveRevision = Boolean(
+    acceptedProposal
+    && activeAcceptedPlan
+    && (
+      !adaptiveProposal.actionable
+      || adaptiveDecision?.status === "dismissed"
+    ),
+  );
+  const reviewProposal = showActiveRevision ? activeAcceptedPlan!.proposal : adaptiveProposal;
+  const reviewDecision = showActiveRevision ? activeAcceptedPlan : adaptiveDecision;
+  const sessions = useMemo(
+    () => applyAdaptivePlan(baseSessions, acceptedProposal),
+    [acceptedProposal, baseSessions],
+  );
+  const activityMatchingSessions = useMemo(
+    () => replaceCurrentWeekActivitySessions(baseActivitySessions, sessions),
+    [baseActivitySessions, sessions],
+  );
+  const activities = useMemo(
+    () => attachActivityInsights(uploads as ActivityRecord[], activityMatchingSessions, metrics),
+    [activityMatchingSessions, metrics, uploads],
+  );
+  const stravaAnalysisStats = useMemo<StravaAnalysisStats>(() => {
+    const analyzed = activities.filter(
+      (activity) =>
+        activity.source === "strava"
+        && activity.status === "ready"
+        && Boolean(activity.summary)
+        && !isDuplicateActivity(activity),
+    );
+    const runs = analyzed.filter((activity) =>
+      activity.summary?.sport.toLowerCase().includes("run"));
+    const latestActivityDate = analyzed
+      .map((activity) => activity.summary?.activityDate ?? "")
+      .filter(isIsoDate)
+      .sort()
+      .at(-1) ?? null;
+
+    return {
+      analyzed: analyzed.length,
+      runs: runs.length,
+      workouts: analyzed.length - runs.length,
+      withHeartRate: analyzed.filter(
+        (activity) => (activity.summary?.analysis.recordedHeartRateSeconds ?? 0) > 0,
+      ).length,
+      withPower: analyzed.filter(
+        (activity) => (activity.summary?.analysis.recordedPowerSeconds ?? 0) > 0,
+      ).length,
+      runDistanceKm: runs.reduce(
+        (sum, activity) => sum + (activity.summary?.distanceMeters ?? 0),
+        0,
+      ) / 1_000,
+      latestActivityDate,
+    };
+  }, [activities]);
+  const decisionActivities = useMemo(
+    () => activities.filter(
+      (activity) =>
+        !cloud.processingActivityIds.includes(activity.id)
+        && activityUsesCurrentThresholds(activity, metrics),
+    ),
+    [activities, cloud.processingActivityIds, metrics],
+  );
+  const activityPlannedSessions = useMemo<ActivityPlannedSession[]>(
+    () => activityMatchingSessions.map(({ id, plannedFor, title, kind, detail }) => ({
+      id,
+      plannedFor,
+      title,
+      kind,
+      detail,
+    })),
+    [activityMatchingSessions],
+  );
+  const activityActualsBySession = useMemo(
+    () => getActivityActualsBySession(activities),
+    [activities],
+  );
+  const completedSessionIds = useMemo(() => {
+    const completed = new Set<string>(Object.keys(checkIns));
+    activities.forEach((activity) => {
+      if (
+        activity.status === "ready"
+        && activity.summary
+        && activity.linkedSessionId
+        && !isDuplicateActivity(activity)
+      ) {
+        completed.add(activity.linkedSessionId);
+      }
+    });
+    return completed;
+  }, [activities, checkIns]);
+  const todaySession = useMemo(() => getTodaySession(sessions, calendarNow), [calendarNow, sessions]);
+  const currentPhase = useMemo(
+    () => getTrainingPhases(calendarNow).find((phase) => phase.status === "active") ?? null,
+    [calendarNow],
+  );
+  const phaseWeekLabel = getPhaseWeekLabel(today, currentPhase);
+
+  useEffect(() => {
+    const stravaResult = stravaCallbackFromHref(window.location.href);
+    if (
+      !stravaResult
+      || stravaCallbackHandledRef.current
+      || !cloud.authReady
+      || !cloud.dataReady
+      || !cloud.stravaStatusReady
+      || !cloud.session
+    ) {
+      return;
+    }
+
+    stravaCallbackHandledRef.current = true;
+    window.history.replaceState(
+      {},
+      "",
+      hrefWithoutStravaCallback(window.location.href),
+    );
+
+    if (stravaResult === "connected") {
+      toast.success("เชื่อม Strava แล้ว กำลังนำเข้ากิจกรรมล่าสุด");
+      void cloud.syncStrava()
+        .then((result: StravaSyncResult) => {
+          const analyzed = result.imported + result.updated;
+          toast.success(
+            analyzed > 0
+              ? `นำเข้าและวิเคราะห์กิจกรรมแล้ว ${analyzed} รายการ`
+              : "ข้อมูล Strava เป็นเวอร์ชันล่าสุดแล้ว",
+          );
+        })
+        .catch(reportSaveError);
+    } else if (stravaResult === "denied") {
+      toast.error("ยังไม่ได้อนุญาตให้แอปอ่านกิจกรรมจาก Strava");
+    } else {
+      toast.error("เชื่อม Strava ไม่สำเร็จ กรุณาลองใหม่");
+    }
+  }, [
+    cloud.authReady,
+    cloud.dataReady,
+    cloud.session,
+    cloud.stravaStatusReady,
+    cloud.syncStrava,
+  ]);
 
   const completedRuns = useMemo(
-    () => sessions.filter((session) => session.kind === "easy" || session.kind === "long").filter((session) => checkIns[session.id]).length,
-    [checkIns, sessions],
+    () => sessions
+      .filter((session) => ["easy", "long", "quality", "race"].includes(session.kind))
+      .filter(
+        (session) =>
+          session.prescription.execution === "scheduled"
+          || (session.kind === "long" && session.prescription.execution === "optional"),
+      )
+      .filter((session) => completedSessionIds.has(session.id))
+      .length,
+    [completedSessionIds, sessions],
   );
+  const weeklyRunGoal = useMemo(
+    () => sessions.filter(
+      (session) =>
+        ["easy", "long", "quality", "race"].includes(session.kind)
+        && (
+          session.prescription.execution === "scheduled"
+          || (session.kind === "long" && session.prescription.execution === "optional")
+        ),
+    ).length,
+    [sessions],
+  );
+
+  useEffect(() => {
+    if (!cloud.session || !cloud.dataReady) return;
+    const eligible = activities.filter((activity) =>
+      activity.status === "ready"
+      && Boolean(activity.summary)
+      && !cloud.processingActivityIds.includes(activity.id)
+      && !activity.linkedSessionId
+      && !activity.autoMatchDismissedAt
+      && !isDuplicateActivity(activity)
+      && Boolean(activity.suggestedSessionId)
+      && (activity.matchConfidence ?? 0) >= AUTO_ACTIVITY_MATCH_MIN_CONFIDENCE
+      && !autoLinkAttemptedRef.current.has(
+        `${activity.id}:${activity.suggestedSessionId}`,
+      ));
+
+    eligible.forEach((activity) => {
+      const sessionId = activity.suggestedSessionId;
+      if (!sessionId) return;
+      const attemptKey = `${activity.id}:${sessionId}`;
+      autoLinkAttemptedRef.current.add(attemptKey);
+      void cloud.linkActivityToSession(activity.id, sessionId, {
+        source: "auto",
+        confidence: activity.matchConfidence,
+        reason: activity.matchReason
+          ?? "วันที่และชนิดกิจกรรมตรงกับ session เดียวในตาราง",
+      }).then(() => {
+        autoLinkRetryCountRef.current.delete(attemptKey);
+      }).catch((error) => {
+        reportSaveError(error);
+        const retryCount = (autoLinkRetryCountRef.current.get(attemptKey) ?? 0) + 1;
+        autoLinkRetryCountRef.current.set(attemptKey, retryCount);
+        if (retryCount >= 3) return;
+        window.setTimeout(() => {
+          autoLinkAttemptedRef.current.delete(attemptKey);
+          setAutoLinkRetryVersion((current) => current + 1);
+        }, retryCount * 1_500);
+      });
+    });
+  }, [
+    autoLinkRetryVersion,
+    activities,
+    cloud.dataReady,
+    cloud.linkActivityToSession,
+    cloud.processingActivityIds,
+    cloud.session,
+  ]);
 
   function handleNavigate(nextView: View) {
     setView(nextView);
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    window.history.replaceState(
+      {},
+      "",
+      hrefForAppView(window.location.href, nextView),
+    );
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    window.scrollTo({ top: 0, behavior: reduceMotion ? "auto" : "smooth" });
   }
 
   function reportSaveError(error: unknown) {
     toast.error(error instanceof Error ? error.message : "บันทึกขึ้น cloud ไม่สำเร็จ");
+  }
+
+  async function handleAdaptiveDecision(proposal: AdaptivePlanProposal, status: AdaptivePlanStatus) {
+    try {
+      await cloud.saveAdaptivePlanDecision(proposal, status);
+      if (status === "accepted") toast.success("ใช้แผนที่ปรับแล้ว");
+      if (status === "dismissed") toast.success("คงแผนเดิมสำหรับข้อเสนอนี้");
+      if (status === "reverted") toast.success("ย้อนกลับเป็นแผนเดิมแล้ว");
+    } catch (error) {
+      reportSaveError(error);
+      throw error;
+    }
   }
 
   if (!cloud.authReady || (cloud.configured && cloud.session && !cloud.dataReady)) {
@@ -357,16 +999,17 @@ function App() {
 
   return (
     <div className="min-h-dvh bg-paper text-ink lg:grid lg:grid-cols-[17rem_minmax(0,1fr)]">
-      <Sidebar currentView={view} onNavigate={handleNavigate} />
+      <Sidebar currentView={view} today={today} onNavigate={handleNavigate} />
 
-      <main className="min-w-0 pb-28 lg:pb-10">
+      <main className="min-w-0 pb-[calc(5rem+env(safe-area-inset-bottom))] lg:pb-10">
         <header className="flex items-center justify-between border-b border-ink/15 px-5 py-4 sm:px-8 lg:px-10">
           <div>
             <p className="font-display text-xs font-semibold uppercase text-ink/50">Road to Bangsaen21</p>
             <h1 className="font-display text-xl font-semibold text-balance sm:text-2xl">
               {view === "today" && "กลับมาวิ่งอย่างฉลาด"}
+              {view === "readiness" && "Morning Readiness"}
               {view === "plan" && "แผนฝึก 22 สัปดาห์"}
-              {view === "upload" && "นำเข้ากิจกรรม"}
+              {view === "upload" && "กิจกรรม"}
               {view === "profile" && "ข้อมูลนักวิ่ง"}
             </h1>
           </div>
@@ -391,10 +1034,11 @@ function App() {
 
         <CloudStatusBar configured={cloud.configured} state={cloud.syncState} error={cloud.cloudError} />
 
-        {view === "today" && <TodayView sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} completedRuns={completedRuns} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} coachRatings={coachRatings} onSaveCoachRating={cloud.saveCoachRating} onNavigate={handleNavigate} />}
-        {view === "plan" && <PlanView sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} />}
-        {view === "upload" && <UploadView uploads={uploads} onUpload={cloud.uploadActivityFiles} cloudEnabled={cloud.configured} />}
-        {view === "profile" && <ProfileView metrics={metrics} onSaveThreshold={cloud.saveThreshold} onSaveBenchmark={cloud.saveBenchmark} targets={targets} />}
+        {view === "today" && <TodayView today={today} todaySession={todaySession} phaseWeekLabel={phaseWeekLabel} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} completedRuns={completedRuns} weeklyRunGoal={weeklyRunGoal} completedSessionIds={completedSessionIds} activityActualsBySession={activityActualsBySession} activities={decisionActivities} checkIns={checkIns} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} coachRatings={coachRatings} onSaveCoachRating={cloud.saveCoachRating} morningReadiness={todayReadiness} adaptiveProposal={reviewProposal} adaptiveDecision={reviewDecision} onNavigate={handleNavigate} />}
+        {view === "readiness" && <MorningReadinessView cloudEnabled={cloud.configured} latest={cloud.readinessHistory[0] || null} history={cloud.readinessHistory} loading={cloud.syncState === "loading"} onUpload={cloud.uploadReadinessScreenshot} onCreateManualDraft={emptyReadinessDraft} onConfirm={cloud.confirmReadiness} />}
+        {view === "plan" && <PlanView today={today} sessions={sessions} targets={targets} hyroxDay={hyroxDay} setHyroxDay={(day) => void cloud.saveHyroxDay(day).catch(reportSaveError)} checkIns={checkIns} completedSessionIds={completedSessionIds} activityActualsBySession={activityActualsBySession} onSaveCheckIn={(sessionId, value) => cloud.saveCheckIn(sessionId, value)} morningReadiness={todayReadiness} adaptiveProposal={reviewProposal} adaptiveDecision={reviewDecision} lockedSessionIds={new Set(cloud.lockedSessionIds)} onAdaptiveDecision={(status) => handleAdaptiveDecision(reviewProposal, status)} onToggleSessionLock={(sessionId, locked) => void cloud.setSessionLocked(sessionId, locked).catch(reportSaveError)} />}
+        {view === "upload" && <ActivityCenter activities={activities} plannedSessions={activityPlannedSessions} processingIds={cloud.processingActivityIds} loading={cloud.syncState === "loading"} error={cloud.cloudError} cloudEnabled={cloud.configured} adaptiveProposal={adaptiveProposal} onOpenPlan={() => handleNavigate("plan")} onUpload={cloud.uploadActivityFiles} onProcess={cloud.processActivity} onLinkSession={cloud.linkActivityToSession} onRetry={cloud.retryActivity} />}
+        {view === "profile" && <ProfileView today={today} metrics={metrics} onSaveThreshold={cloud.saveThreshold} onSaveBenchmark={cloud.saveBenchmark} targets={targets} stravaConnection={cloud.stravaConnection} stravaAnalysisStats={stravaAnalysisStats} stravaOperation={cloud.stravaOperation} stravaError={cloud.stravaError} onConnectStrava={cloud.connectStrava} onSyncStrava={cloud.syncStrava} onDisconnectStrava={cloud.disconnectStrava} onOpenActivities={() => handleNavigate("upload")} onSignOut={cloud.session ? () => void cloud.signOut().catch(reportSaveError) : undefined} />}
       </main>
 
       <MobileNav currentView={view} onNavigate={handleNavigate} />
@@ -436,19 +1080,19 @@ function AuthScreen({ onSignIn }: { onSignIn: (email: string) => Promise<void> }
 
   return (
     <main className="grid min-h-dvh bg-paper text-ink lg:grid-cols-[minmax(0,1.1fr)_minmax(22rem,0.9fr)]">
-      <section className="paper-grid flex min-h-80 flex-col justify-between border-b border-ink p-7 sm:p-12 lg:min-h-dvh lg:border-b-0 lg:border-r lg:p-16">
+      <section className="paper-grid order-2 flex flex-col justify-between border-t border-ink p-5 sm:p-10 lg:order-none lg:min-h-dvh lg:border-r lg:border-t-0 lg:p-16">
         <div className="flex items-center gap-3">
           <div className="grid size-11 place-items-center bg-coral"><Footprints aria-hidden="true" className="size-5" /></div>
           <div><p className="font-display text-xl font-semibold">SUB/2</p><p className="text-xs text-ink/50">Personal run lab</p></div>
         </div>
-        <div className="max-w-3xl py-16">
+        <div className="max-w-3xl py-8 sm:py-12 lg:py-16">
           <p className="font-display text-xs font-semibold uppercase text-coral">Road to Bangsaen21</p>
-          <h1 className="mt-5 font-display text-5xl font-semibold text-balance sm:text-7xl">ข้อมูลการซ้อมอยู่กับคุณทุกอุปกรณ์</h1>
+          <h1 className="mt-5 font-display text-4xl font-semibold text-balance sm:text-6xl lg:text-7xl">ข้อมูลการซ้อมอยู่กับคุณทุกอุปกรณ์</h1>
           <p className="mt-6 max-w-xl text-base leading-7 text-pretty text-ink/60">เข้าสู่ระบบด้วยลิงก์ทางอีเมล เพื่อบันทึก Threshold, check-in และไฟล์กิจกรรมลงพื้นที่ส่วนตัวบน Supabase</p>
         </div>
         <p className="text-sm text-ink/45">Vercel · Supabase Auth · Private Storage</p>
       </section>
-      <section className="grid place-items-center bg-ink p-6 text-sheet sm:p-12">
+      <section className="order-1 grid min-h-dvh place-items-center bg-ink p-6 text-sheet sm:p-10 lg:order-none lg:min-h-0 lg:p-12">
         <div className="w-full max-w-md">
           <Database aria-hidden="true" className="size-8 text-coral" />
           <h2 className="mt-6 font-display text-3xl font-semibold text-balance">เข้าสู่ Run Lab</h2>
@@ -456,13 +1100,13 @@ function AuthScreen({ onSignIn }: { onSignIn: (email: string) => Promise<void> }
           {sent ? (
             <div className="mt-8 border border-coral bg-coral p-5 text-ink" role="status">
               <p className="font-display font-semibold">ส่งลิงก์แล้ว</p>
-              <p className="mt-1 text-sm text-pretty">เปิดอีเมลของ {email} แล้วกดลิงก์เพื่อกลับมาที่แอป</p>
+              <p className="mt-1 break-words text-sm text-pretty">เปิดอีเมลของ {email} แล้วกดลิงก์เพื่อกลับมาที่แอป</p>
               <button type="button" onClick={() => setSent(false)} className="mt-4 min-h-11 text-sm font-semibold underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ink">ใช้อีเมลอื่น</button>
             </div>
           ) : (
             <form onSubmit={handleSubmit} className="mt-8 grid gap-4">
-              <label className="grid gap-2 text-sm font-medium">อีเมล<input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} className="min-h-12 border border-sheet/25 bg-transparent px-3 text-base outline-none focus:border-sheet focus:ring-2 focus:ring-coral" placeholder="you@example.com" /></label>
-              {error && <p role="alert" className="border-l-4 border-coral bg-sheet/10 px-4 py-3 text-sm text-sheet">{error}</p>}
+              <label className="grid gap-2 text-sm font-medium">อีเมล<input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} aria-invalid={Boolean(error)} aria-describedby={error ? "auth-email-error" : undefined} className="min-h-12 border border-sheet/25 bg-transparent px-3 text-base outline-none focus:border-sheet focus:ring-2 focus:ring-coral" placeholder="you@example.com" /></label>
+              {error && <p id="auth-email-error" role="alert" className="break-words border-l-4 border-coral bg-sheet/10 px-4 py-3 text-sm text-sheet">{error}</p>}
               <button type="submit" disabled={submitting} className="min-h-12 bg-coral px-5 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/90 focus-visible:ring-2 focus-visible:ring-sheet disabled:cursor-not-allowed disabled:opacity-60">{submitting ? "กำลังส่ง…" : "ส่ง Magic Link"}</button>
             </form>
           )}
@@ -485,12 +1129,19 @@ function CloudStatusBar({ configured, state, error }: { configured: boolean; sta
   return (
     <div className={cn("flex min-h-10 items-center gap-2 border-b px-5 py-2 text-xs sm:px-8 lg:px-10", isError ? "border-coral bg-coral/10 text-ink" : "border-ink/10 bg-sheet text-ink/55")} role={isError ? "alert" : "status"}>
       <Icon aria-hidden="true" className={cn("size-4 shrink-0", configured && !isError && "text-moss")} />
-      <span className="truncate">{label}</span>
+      <span className="min-w-0 break-words">{label}</span>
     </div>
   );
 }
 
-function Sidebar({ currentView, onNavigate }: { currentView: View; onNavigate: (view: View) => void }) {
+function Sidebar({ currentView, today, onNavigate }: { currentView: View; today: IsoDate; onNavigate: (view: View) => void }) {
+  const races = getRaceCountdowns(bangkokNoon(today));
+  const goalRace = races.find((race) => race.role === "Race A") ?? races.at(-1);
+  const phases = getTrainingPhases(bangkokNoon(today));
+  const planStart = phases[0]?.startDate ?? today;
+  const totalPlanDays = goalRace ? Math.max(1, differenceInIsoDateDays(planStart, goalRace.date)) : 1;
+  const daysUntilRace = goalRace ? Math.max(0, goalRace.daysUntil) : 0;
+  const planProgress = Math.max(0, Math.min(100, ((totalPlanDays - daysUntilRace) / totalPlanDays) * 100));
   return (
     <aside className="hidden min-h-dvh flex-col bg-ink px-5 py-6 text-sheet lg:flex">
       <div className="flex items-center gap-3 border-b border-sheet/15 pb-6">
@@ -512,6 +1163,7 @@ function Sidebar({ currentView, onNavigate }: { currentView: View; onNavigate: (
               key={item.id}
               type="button"
               onClick={() => onNavigate(item.id)}
+              aria-current={active ? "page" : undefined}
               className={cn(
                 "flex min-h-11 items-center gap-3 px-3 text-left text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-coral",
                 active ? "bg-sheet text-ink" : "text-sheet/65 hover:bg-sheet/10 hover:text-sheet",
@@ -526,12 +1178,19 @@ function Sidebar({ currentView, onNavigate }: { currentView: View; onNavigate: (
 
       <div className="mt-auto border-t border-sheet/15 pt-6">
         <p className="font-display text-xs font-semibold uppercase text-coral">Race day</p>
-        <p className="mt-2 font-display text-4xl font-semibold tabular-nums">153</p>
+        <p className="mt-2 font-display text-4xl font-semibold tabular-nums">{daysUntilRace}</p>
         <p className="text-sm text-sheet/55">วันถึง Bangsaen21</p>
-        <div className="mt-5 h-1.5 bg-sheet/15" aria-label="ความคืบหน้าสู่วันแข่ง">
-          <div className="h-full w-[6%] bg-coral" />
+        <div
+          className="mt-5 h-1.5 bg-sheet/15"
+          role="progressbar"
+          aria-label="ความคืบหน้าสู่วันแข่ง"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(planProgress)}
+        >
+          <div className="h-full bg-coral" style={{ width: `${planProgress}%` }} />
         </div>
-        <p className="mt-2 text-xs text-sheet/40">20 ธันวาคม 2026</p>
+        <p className="mt-2 text-xs text-sheet/40">{goalRace ? formatThaiDate(goalRace.date) : "รอวันแข่ง"}</p>
       </div>
     </aside>
   );
@@ -540,8 +1199,12 @@ function Sidebar({ currentView, onNavigate }: { currentView: View; onNavigate: (
 function MobileNav({ currentView, onNavigate }: { currentView: View; onNavigate: (view: View) => void }) {
   return (
     <nav
-      className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-4 border-t border-sheet/15 bg-ink px-2 pt-2 text-sheet lg:hidden"
-      style={{ paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))" }}
+      className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 overflow-hidden border-t border-sheet/15 bg-ink text-sheet lg:hidden"
+      style={{
+        paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))",
+        paddingLeft: "max(0.25rem, env(safe-area-inset-left))",
+        paddingRight: "max(0.25rem, env(safe-area-inset-right))",
+      }}
       aria-label="เมนูมือถือ"
     >
       {navItems.map((item) => {
@@ -552,13 +1215,15 @@ function MobileNav({ currentView, onNavigate }: { currentView: View; onNavigate:
             type="button"
             key={item.id}
             onClick={() => onNavigate(item.id)}
+            aria-current={active ? "page" : undefined}
             className={cn(
-              "flex min-h-12 flex-col items-center justify-center gap-1 text-xs outline-none focus-visible:ring-2 focus-visible:ring-coral",
-              active ? "text-coral" : "text-sheet/55",
+              "relative flex min-h-14 min-w-0 touch-manipulation flex-col items-center justify-center gap-1 overflow-hidden px-1 py-1 text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-coral",
+              active ? "bg-sheet/10 text-coral" : "text-sheet/55",
             )}
           >
-            <Icon aria-hidden="true" className="size-5" />
-            {item.label}
+            {active && <span aria-hidden="true" className="absolute inset-x-3 top-0 h-0.5 bg-coral" />}
+            <Icon aria-hidden="true" className="size-5 shrink-0" />
+            <span className="max-w-full truncate whitespace-nowrap">{item.label}</span>
           </button>
         );
       })}
@@ -566,32 +1231,292 @@ function MobileNav({ currentView, onNavigate }: { currentView: View; onNavigate:
   );
 }
 
+type TodayMetric = {
+  label: string;
+  value: string;
+  unit: string;
+  icon: typeof Activity;
+};
+
+function getTodayGuidance(session: Session | null, targets: TrainingTargets): {
+  badge: string;
+  title: string;
+  body: string;
+  metrics: TodayMetric[];
+  rules: string[];
+} {
+  if (!session) {
+    return {
+      badge: "ยังไม่มีเซสชัน",
+      title: "ตรวจตารางก่อนเริ่มซ้อม",
+      body: "วันนี้อยู่นอกตารางที่สร้างไว้ จึงยังไม่ควรเดางานซ้อมจากวันอื่น",
+      metrics: [
+        { label: "สถานะ", value: "รอตาราง", unit: "ไม่เดางานเอง", icon: CalendarDays },
+        { label: "ความหนัก", value: "—", unit: "RPE", icon: Gauge },
+        { label: "หัวใจ", value: "—", unit: "bpm", icon: HeartPulse },
+      ],
+      rules: [
+        "เปิดตารางเพื่อตรวจช่วงแผนและวันที่",
+        "ไม่ใช้เซสชันของเมื่อวานแทนวันนี้",
+        "หากมีอาการเจ็บให้พักและประเมินอาการก่อน",
+      ],
+    };
+  }
+
+  if (session.prescription.execution === "skip") {
+    return {
+      badge: "Safety hold",
+      title: "พัก session นี้ก่อน",
+      body: `${session.detail} ระบบพักงานตาม pain / illness signal ที่บันทึกไว้ ไม่ต้องชดเชยในวันเดียวกัน`,
+      metrics: [
+        { label: "การซ้อม", value: "พัก", unit: "ตาม safety gate", icon: ShieldCheck },
+        { label: "งานหนัก", value: "0", unit: "ครั้งวันนี้", icon: Zap },
+        { label: "เช็กอาการ", value: "ก่อน", unit: "กลับมาซ้อม", icon: HeartPulse },
+      ],
+      rules: [
+        "ไม่เริ่ม HYROX, race หรือ run ตาม session เดิม",
+        "ไม่ย้ายงานนี้ไปพรุ่งนี้โดยอัตโนมัติ",
+        "บันทึกอาการซ้ำเมื่อสถานะเปลี่ยน",
+        "อาการเจ็บเฉียบพลันหรือผิดปกติควรประเมินกับผู้เชี่ยวชาญ",
+      ],
+    };
+  }
+
+  if (session.adaptation?.decision === "deintensify") {
+    return {
+      badge: "Adapted · Easy only",
+      title: `${session.title} ลดเป็น Easy`,
+      body: `${session.detail} วันนี้ตัดเป้าความเร็วเดิมออกและคุม effort เพื่อเว้นระยะจากงานหนัก`,
+      metrics: [
+        { label: "หัวใจ", value: `${targets.easyHrLow}–${targets.easyHrHigh}`, unit: "bpm", icon: HeartPulse },
+        { label: "กำลัง", value: `${targets.easyPowerLow}–${targets.easyPowerHigh}`, unit: "watt", icon: Zap },
+        { label: "ความรู้สึก", value: "2–3", unit: "RPE", icon: Gauge },
+      ],
+      rules: [
+        "ไม่ทำ rep, tempo หรือเร่งปิดงาน",
+        "พูดเป็นประโยคยาวได้ตลอด",
+        `HR เกิน ${targets.easyHrHigh + 2} ต่อเนื่อง ให้เดิน 1 นาที`,
+        "จบตามเวลาที่ปรับแล้ว แม้รู้สึกว่ายังทำต่อได้",
+      ],
+    };
+  }
+
+  if (session.kind === "rest") {
+    return {
+      badge: "Recovery day",
+      title: session.title,
+      body: `${session.detail} วันพักเป็นส่วนหนึ่งของแผน ไม่ต้องชดเชยงานวิ่งจากวันอื่น`,
+      metrics: [
+        { label: "การซ้อม", value: "พัก", unit: "ตามแผน", icon: Clock3 },
+        { label: "Mobility", value: "10", unit: "นาที (ถ้าสบาย)", icon: Activity },
+        { label: "Pain check", value: "0", unit: "เป้าหมาย", icon: HeartPulse },
+      ],
+      rules: [
+        "ไม่ย้ายงานหนักมาใส่วันพักโดยอัตโนมัติ",
+        "ทำ mobility เบา ๆ ได้เมื่อไม่มีอาการเจ็บ",
+        "เดินสบายได้ แต่ไม่ต้องไล่ระยะหรือแคลอรี",
+        "ถ้ามี pain หรือ illness ให้บันทึก Morning Readiness",
+      ],
+    };
+  }
+
+  if (session.kind === "hyrox") {
+    return {
+      badge: "HYROX today",
+      title: session.title,
+      body: `${session.detail} วันนี้นับเป็น hard stimulus หลัก จึงไม่เติมงานวิ่งเร็วซ้ำ`,
+      metrics: [
+        { label: "คลาส", value: "60", unit: "นาที", icon: Dumbbell },
+        { label: "ความรู้สึก", value: "7–8", unit: "RPE", icon: Gauge },
+        { label: "งานหนัก", value: "1", unit: "ครั้งสัปดาห์นี้", icon: Zap },
+      ],
+      rules: [
+        "วอร์มอัปจนการเคลื่อนไหวลื่นก่อนเพิ่ม effort",
+        "รักษาเทคนิคเมื่อหัวใจขึ้นสูง",
+        "ไม่เติม interval หรือ tempo หลังคลาส",
+        "หยุดและเช็กอาการทันทีเมื่อมี pain เฉพาะจุด",
+      ],
+    };
+  }
+
+  if (session.kind === "race") {
+    return {
+      badge: "Race day",
+      title: session.title,
+      body: `${session.detail} วันนี้ทำตาม race plan และใช้สัญญาณร่างกายจริงเหนือเป้าตัวเลข`,
+      metrics: [
+        { label: "สถานะ", value: "แข่ง", unit: "ตาม race plan", icon: Flag },
+        { label: "ความรู้สึก", value: "คุมต้น", unit: "ไม่ไล่ตั้งแต่แรก", icon: Gauge },
+        { label: "Safety", value: "อาการ", unit: "มาก่อนเวลา", icon: HeartPulse },
+      ],
+      rules: [
+        "วอร์มอัปและออกตัวตามแผนที่เตรียมไว้",
+        "ไม่เปลี่ยนเป้าหมายจากความรู้สึกช่วงกิโลเมตรแรก",
+        "รับน้ำและพลังงานตามที่ทดลองมาแล้ว",
+        "ถ้ามีอาการผิดปกติ ให้ลด effort หรือหยุดโดยไม่ฝืนเวลา",
+      ],
+    };
+  }
+
+  if (session.kind === "quality") {
+    return {
+      badge: "Quality run today",
+      title: session.title,
+      body: `${session.detail} ทำเฉพาะเมื่อ readiness พร้อมและไม่มี pain`,
+      metrics: [
+        { label: "เป้าหมาย", value: targets.paces ? formatPace(targets.paces.threshold) : "ตาม RPE", unit: targets.paces ? "/กม. reference" : "ยังไม่มี benchmark", icon: Gauge },
+        { label: "กำลัง", value: `${Math.round(targets.easyPowerHigh * 1.08)}+`, unit: "watt reference", icon: Zap },
+        { label: "ความรู้สึก", value: "6–8", unit: "RPE", icon: HeartPulse },
+      ],
+      rules: [
+        "วอร์มอัป Easy อย่างน้อย 10–15 นาที",
+        "หยุดงานเร็วเมื่อฟอร์มเสียหรือ effort กระโดดผิดปกติ",
+        "ไม่ไล่ HR peak และไม่เติม rep นอกแผน",
+        "คูลดาวน์จนหายใจกลับมาสบาย",
+      ],
+    };
+  }
+
+  const isLong = session.kind === "long";
+  return {
+    badge: isLong ? "Long run today" : session.title === "Recovery run" ? "Recovery run today" : "Easy run today",
+    title: session.title,
+    body: `${session.detail} คุม effort ให้สบายและจบโดยยังรู้สึกว่าทำต่อได้`,
+    metrics: [
+      { label: "หัวใจ", value: `${targets.easyHrLow}–${targets.easyHrHigh}`, unit: "bpm", icon: HeartPulse },
+      { label: "กำลัง", value: `${targets.easyPowerLow}–${targets.easyPowerHigh}`, unit: "watt", icon: Zap },
+      { label: "ความรู้สึก", value: isLong ? "2–4" : "2–3", unit: "RPE", icon: Gauge },
+    ],
+    rules: [
+      "10 นาทีแรกช้ากว่าที่คิดว่าช้า",
+      "พูดเป็นประโยคยาวได้ตลอด",
+      `HR เกิน ${targets.easyHrHigh + 2} ต่อเนื่อง ให้เดิน 1 นาที`,
+      isLong ? "เช็กขาอีกครั้งก่อนต่อเวลาช่วงท้าย" : "ไม่ดูเพซและไม่เร่งปิดงาน",
+    ],
+  };
+}
+
+function formatPrescription(value: SessionPrescription) {
+  if (value.execution === "skip") return "พัก / งด session";
+  const duration = value.durationRangeMinutes
+    ? `${value.durationRangeMinutes[0]}–${value.durationRangeMinutes[1]} นาที`
+    : value.durationMinutes
+      ? `${value.durationMinutes} นาที`
+      : null;
+  const heartRate = value.heartRateRange
+    ? `HR ${value.heartRateRange[0]}–${value.heartRateRange[1]}`
+    : null;
+  const rpe = value.rpeRange ? `RPE ${value.rpeRange[0]}–${value.rpeRange[1]}` : null;
+  return [duration, heartRate, rpe].filter(Boolean).join(" · ") || "ทำตาม effort ของ session";
+}
+
+function adaptiveDecisionLabel(decision: AdaptivePlanStatus | null) {
+  if (decision === "accepted") return "ใช้งานอยู่";
+  if (decision === "dismissed") return "คงแผนเดิม";
+  if (decision === "reverted") return "ย้อนกลับแล้ว";
+  return "รอตรวจสอบ";
+}
+
+function AdaptivePlanBanner({
+  proposal,
+  decision,
+  onOpen,
+}: {
+  proposal: AdaptivePlanProposal;
+  decision: PersistedAdaptivePlan | null;
+  onOpen: () => void;
+}) {
+  if (!proposal.actionable || decision?.status === "dismissed" || decision?.status === "reverted") return null;
+  const accepted = decision?.status === "accepted";
+  return (
+    <section
+      className={cn(
+        "mt-6 grid gap-5 border p-5 sm:grid-cols-[auto_minmax(0,1fr)_auto] sm:items-center sm:p-6",
+        accepted ? "border-moss bg-moss text-sheet" : "border-ink bg-coral text-ink",
+      )}
+      aria-live="polite"
+    >
+      <div className={cn("grid size-11 place-items-center border", accepted ? "border-sheet/25" : "border-ink/25")}>
+        {accepted
+          ? <ShieldCheck aria-hidden="true" className="size-5" />
+          : <TrendingUp aria-hidden="true" className="size-5" />}
+      </div>
+      <div className="min-w-0">
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="font-display text-xs font-semibold uppercase">Adaptive revision</p>
+          <span className="border border-current/25 px-2 py-0.5 text-xs tabular-nums">
+            Confidence {proposal.confidence}%
+          </span>
+        </div>
+        <h2 className="mt-1 font-display text-xl font-semibold text-balance">
+          {accepted ? `ปรับแผนแล้ว ${proposal.changes.length} session` : proposal.title}
+        </h2>
+        <p className="mt-1 text-sm leading-6 text-pretty opacity-75">{proposal.summary}</p>
+      </div>
+      <button
+        type="button"
+        onClick={onOpen}
+        className={cn(
+          "flex min-h-11 items-center justify-between gap-3 border px-4 text-sm font-semibold outline-none focus-visible:ring-2",
+          accepted
+            ? "border-sheet/30 hover:bg-sheet/10 focus-visible:ring-coral"
+            : "border-ink/30 hover:bg-sheet/30 focus-visible:ring-ink",
+        )}
+      >
+        {accepted ? "ดูและย้อนกลับ" : "ดูก่อน / หลัง"}
+        <ChevronRight aria-hidden="true" className="size-4" />
+      </button>
+    </section>
+  );
+}
+
 function TodayView({
+  today,
+  todaySession,
+  phaseWeekLabel,
   sessions,
   targets,
   hyroxDay,
   setHyroxDay,
   completedRuns,
+  weeklyRunGoal,
+  completedSessionIds,
+  activityActualsBySession,
+  activities,
   checkIns,
   onSaveCheckIn,
   coachRatings,
   onSaveCoachRating,
+  morningReadiness,
+  adaptiveProposal,
+  adaptiveDecision,
   onNavigate,
 }: {
+  today: IsoDate;
+  todaySession: Session | null;
+  phaseWeekLabel: string;
   sessions: Session[];
   targets: TrainingTargets;
   hyroxDay: HyroxDay;
   setHyroxDay: (day: HyroxDay) => void;
   completedRuns: number;
+  weeklyRunGoal: number;
+  completedSessionIds: ReadonlySet<string>;
+  activityActualsBySession: ReadonlyMap<string, ActivityActuals>;
+  activities: readonly ActivityRecord[];
   checkIns: Record<string, CheckIn>;
   onSaveCheckIn: (sessionId: string, value: CheckIn) => Promise<void>;
   coachRatings: CoachRatingEvent[];
   onSaveCoachRating: (event: CoachRatingEvent | null, recommendationId: string) => Promise<void>;
+  morningReadiness: DailyReadiness | null;
+  adaptiveProposal: AdaptivePlanProposal;
+  adaptiveDecision: PersistedAdaptivePlan | null;
   onNavigate: (view: View) => void;
 }) {
   const preferenceModel = useMemo(() => getCoachPreferenceModel(coachRatings), [coachRatings]);
-  const coachFeedback = getLocalCoachFeedback(checkIns, sessions, preferenceModel);
+  const coachFeedback = getLocalCoachFeedback(checkIns, preferenceModel, morningReadiness, activities, today);
   const currentRating = coachRatings.find((event) => event.recommendationId === coachFeedback.recommendationId)?.rating;
+  const guidance = getTodayGuidance(todaySession, targets);
 
   async function handleCoachRating(rating: CoachRating) {
     try {
@@ -611,23 +1536,21 @@ function TodayView({
   }
   return (
     <div className="paper-grid px-5 py-6 sm:px-8 lg:px-10 lg:py-8">
-      <section className="grid overflow-hidden border border-ink bg-sheet lg:grid-cols-[minmax(0,1.4fr)_minmax(18rem,0.6fr)]">
+      <section className="grid overflow-hidden border border-ink bg-sheet xl:grid-cols-[minmax(0,1.4fr)_minmax(18rem,0.6fr)]">
         <div className="p-6 sm:p-8 lg:p-10">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="bg-coral px-2.5 py-1 font-display text-xs font-semibold uppercase">เริ่มพรุ่งนี้</span>
-            <span className="font-display text-xs font-semibold uppercase text-ink/50">อังคาร · 21 ก.ค.</span>
+            <span className="bg-coral px-2.5 py-1 font-display text-xs font-semibold uppercase">{guidance.badge}</span>
+            <span className="font-display text-xs font-semibold uppercase text-ink/50">{formatThaiWeekdayDate(today, { weekday: "short" })}</span>
           </div>
-          <h2 className="mt-6 max-w-2xl font-display text-4xl font-semibold text-balance sm:text-5xl lg:text-6xl">
-            30 นาที<br />ที่ไม่ต้องเร็ว
+          <h2 className="mt-6 max-w-2xl font-display text-4xl font-semibold text-balance sm:text-5xl xl:text-6xl">
+            {guidance.title}
           </h2>
           <p className="mt-5 max-w-xl text-base leading-7 text-pretty text-ink/65">
-            งานแรกไม่ใช่พิสูจน์ฟิตเนส แต่คือทำให้ร่างกายจำการวิ่งอีกครั้ง คุมความรู้สึกสบายและจบโดยรู้ว่ายังทำต่อได้
+            {guidance.body}
           </p>
 
-          <div className="mt-8 grid grid-cols-3 gap-px border border-ink/20 bg-ink/20">
-            <Metric label="หัวใจ" value={`${targets.easyHrLow}–${targets.easyHrHigh}`} unit="bpm" icon={HeartPulse} />
-            <Metric label="กำลัง" value={`${targets.easyPowerLow}–${targets.easyPowerHigh}`} unit="watt" icon={Zap} />
-            <Metric label="ความรู้สึก" value="2–3" unit="RPE" icon={Gauge} />
+          <div className="mt-8 grid grid-cols-2 gap-px border border-ink/20 bg-ink/20 sm:grid-cols-3 [&>*:last-child]:col-span-2 sm:[&>*:last-child]:col-span-1">
+            {guidance.metrics.map((metric) => <Metric key={metric.label} {...metric} />)}
           </div>
         </div>
 
@@ -635,29 +1558,41 @@ function TodayView({
           <div>
             <div className="flex items-center justify-between">
               <p className="font-display text-xs font-semibold uppercase text-coral">กติกาของวันนี้</p>
-              <span className="font-display text-xs text-sheet/40">01 / 04</span>
+              <span className="font-display text-xs tabular-nums text-sheet/40">{String(guidance.rules.length).padStart(2, "0")} ข้อ</span>
             </div>
             <ol className="mt-8 grid gap-5 text-sm">
-              <li className="flex gap-3"><span className="text-coral">01</span><span>10 นาทีแรกช้ากว่าที่คิดว่าช้า</span></li>
-              <li className="flex gap-3"><span className="text-coral">02</span><span>พูดเป็นประโยคยาวได้ตลอด</span></li>
-              <li className="flex gap-3"><span className="text-coral">03</span><span>HR เกิน {targets.easyHrHigh + 2} ต่อเนื่อง ให้เดิน 1 นาที</span></li>
-              <li className="flex gap-3"><span className="text-coral">04</span><span>ไม่ดูเพซ ไม่เร่งปิดงาน</span></li>
+              {guidance.rules.map((rule, index) => (
+                <li key={rule} className="flex gap-3"><span className="tabular-nums text-coral">{String(index + 1).padStart(2, "0")}</span><span>{rule}</span></li>
+              ))}
             </ol>
           </div>
-          <CheckInDialog session={sessions[1]} existing={checkIns.tue} onSave={(value) => onSaveCheckIn("tue", value)}>
-            <button type="button" className="mt-10 flex min-h-12 w-full items-center justify-between bg-coral px-4 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/90 focus-visible:ring-2 focus-visible:ring-sheet">
-              เช็กอินหลังวิ่ง
+          {todaySession && todaySession.kind !== "rest" ? (
+            <CheckInDialog key={todaySession.id} session={todaySession} existing={checkIns[todaySession.id]} objectiveActuals={activityActualsBySession.get(todaySession.id)} onSave={(value) => onSaveCheckIn(todaySession.id, value)}>
+              <button type="button" className="mt-10 flex min-h-12 w-full items-center justify-between bg-coral px-4 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/90 focus-visible:ring-2 focus-visible:ring-sheet">
+                {checkIns[todaySession.id] ? "แก้ไขเช็กอินวันนี้" : "เช็กอินหลังซ้อม"}
+                <ChevronRight aria-hidden="true" className="size-5" />
+              </button>
+            </CheckInDialog>
+          ) : (
+            <button type="button" onClick={() => onNavigate("plan")} className="mt-10 flex min-h-12 w-full items-center justify-between border border-sheet/25 px-4 font-display text-sm font-semibold text-sheet outline-none hover:bg-sheet/10 focus-visible:ring-2 focus-visible:ring-coral">
+              ดูตารางสัปดาห์นี้
               <ChevronRight aria-hidden="true" className="size-5" />
             </button>
-          </CheckInDialog>
+          )}
         </div>
       </section>
+
+      <AdaptivePlanBanner
+        proposal={adaptiveProposal}
+        decision={adaptiveDecision}
+        onOpen={() => onNavigate("plan")}
+      />
 
       <section className="mt-8 grid gap-8 xl:grid-cols-[minmax(0,1.35fr)_minmax(18rem,0.65fr)]">
         <div>
           <div className="flex items-end justify-between gap-4">
             <div>
-              <p className="font-display text-xs font-semibold uppercase text-ink/45">Return week 01 · adaptive draft</p>
+              <p className="font-display text-xs font-semibold uppercase text-ink/45">{phaseWeekLabel} · adaptive plan</p>
               <h2 className="mt-1 font-display text-2xl font-semibold text-balance">จังหวะของสัปดาห์</h2>
             </div>
             <button type="button" onClick={() => onNavigate("plan")} className="min-h-11 text-sm font-medium underline decoration-ink/30 underline-offset-4 outline-none hover:decoration-ink focus-visible:ring-2 focus-visible:ring-coral">
@@ -665,11 +1600,11 @@ function TodayView({
             </button>
           </div>
 
-          <WeekendPlanner hyroxDay={hyroxDay} onChange={setHyroxDay} checkIns={checkIns} />
+          <WeekendPlanner sessions={sessions} hyroxDay={hyroxDay} onChange={setHyroxDay} checkIns={checkIns} completedSessionIds={completedSessionIds} />
 
           <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20 bg-sheet/70">
             {sessions.map((session) => (
-              <SessionRow key={session.id} session={session} complete={Boolean(checkIns[session.id])} />
+              <SessionRow key={session.id} session={session} complete={completedSessionIds.has(session.id)} isToday={session.plannedFor === today} />
             ))}
           </div>
         </div>
@@ -733,8 +1668,17 @@ function TodayView({
               </div>
               <p className="mt-2 text-xs text-sheet/40" aria-live="polite">{currentRating ? "บันทึกแล้ว · กดซ้ำเพื่อยกเลิกหรือเลือกใหม่" : "Feedback จะปรับเฉพาะ preference ไม่ข้าม Safety Rules"}</p>
             </div>
-            <p className="mt-5 text-sm text-sheet/60">เก็บข้อมูลแล้ว {completedRuns}/4 runs</p>
-            <div className="mt-3 h-1.5 bg-sheet/20"><div className="h-full bg-coral" style={{ width: `${(completedRuns / 4) * 100}%` }} /></div>
+            <p className="mt-5 text-sm text-sheet/60">งานวิ่งเป้าหมายสำเร็จ {completedRuns}/{weeklyRunGoal} ครั้ง</p>
+            <div
+              className="mt-3 h-1.5 bg-sheet/20"
+              role="progressbar"
+              aria-label="ความคืบหน้าการวิ่งสัปดาห์นี้"
+              aria-valuemin={0}
+              aria-valuemax={weeklyRunGoal}
+              aria-valuenow={completedRuns}
+            >
+              <div className="h-full bg-coral" style={{ width: `${weeklyRunGoal ? (completedRuns / weeklyRunGoal) * 100 : 0}%` }} />
+            </div>
           </div>
         </aside>
       </section>
@@ -749,16 +1693,22 @@ function Metric({ label, value, unit, icon: Icon }: { label: string; value: stri
         <Icon aria-hidden="true" className="hidden size-4 sm:block" />
         <span className="text-xs">{label}</span>
       </div>
-      <p className="mt-2 truncate font-display text-lg font-semibold tabular-nums sm:text-xl">{value}</p>
+      <p className="mt-2 break-words font-display text-base font-semibold leading-tight tabular-nums sm:text-xl">{value}</p>
       <p className="text-xs text-ink/45">{unit}</p>
     </div>
   );
 }
 
-function SessionRow({ session, complete }: { session: Session; complete: boolean }) {
+function SessionRow({ session, complete, isToday = false }: { session: Session; complete: boolean; isToday?: boolean }) {
   const Icon = sessionIcon[session.kind];
   return (
-    <div className="grid grid-cols-[3.5rem_minmax(0,1fr)_auto] items-center gap-3 py-4 sm:grid-cols-[4.5rem_2.5rem_minmax(0,1fr)_auto] sm:gap-4">
+    <div
+      aria-current={isToday ? "date" : undefined}
+      className={cn(
+        "grid grid-cols-[3.5rem_minmax(0,1fr)_auto] items-center gap-3 px-2 py-4 sm:grid-cols-[4.5rem_2.5rem_minmax(0,1fr)_auto] sm:gap-4",
+        isToday && "bg-coral/10",
+      )}
+    >
       <div className="text-center">
         <p className="text-xs text-ink/45">{session.day}</p>
         <p className="font-display text-xl font-semibold tabular-nums">{session.date}</p>
@@ -767,18 +1717,32 @@ function SessionRow({ session, complete }: { session: Session; complete: boolean
         <Icon aria-hidden="true" className="size-5" />
       </div>
       <div className="min-w-0">
-        <p className="truncate text-sm font-semibold">{session.title}</p>
-        <p className="truncate text-sm text-ink/50">{session.detail}</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="line-clamp-2 text-sm font-semibold">{session.title}</p>
+          {isToday && <span className="shrink-0 bg-coral px-2 py-0.5 text-xs font-medium text-ink">วันนี้</span>}
+          {session.adaptation && (
+            <span className="shrink-0 border border-moss px-2 py-0.5 text-xs font-medium text-moss">
+              ปรับแล้ว
+            </span>
+          )}
+        </div>
+        <p className="line-clamp-2 text-sm text-ink/50 sm:line-clamp-1">{session.detail}</p>
+        {session.adaptation && (
+          <p className="mt-1 line-clamp-1 text-xs text-ink/40">
+            เดิม {formatPrescription(session.adaptation.before)}
+          </p>
+        )}
       </div>
-      <div className={cn("grid size-8 place-items-center rounded-full border", complete ? "border-moss bg-moss text-sheet" : "border-ink/20 text-transparent")} aria-label={complete ? "เช็กอินแล้ว" : "ยังไม่เช็กอิน"}>
+      <div className={cn("grid size-8 place-items-center rounded-full border", complete ? "border-moss bg-moss text-sheet" : "border-ink/20 text-transparent")} aria-label={complete ? "บันทึกผลการซ้อมแล้ว" : "ยังไม่มีผลการซ้อม"}>
         <Check aria-hidden="true" className="size-4" />
       </div>
     </div>
   );
 }
 
-function getWeekendSuggestion(hyroxDay: HyroxDay, checkIns: Record<string, CheckIn>) {
-  const saturdayCheckIn = checkIns.sat;
+function getWeekendSuggestion(hyroxDay: HyroxDay, checkIns: Record<string, CheckIn>, sessions: Session[]) {
+  const saturdaySession = sessions[5];
+  const saturdayCheckIn = saturdaySession ? checkIns[saturdaySession.id] : undefined;
   const needsRecovery = Boolean(saturdayCheckIn?.pain || (saturdayCheckIn && (saturdayCheckIn.rpe >= 9 || saturdayCheckIn.soreness >= 3)));
 
   if (hyroxDay === "sat") {
@@ -814,27 +1778,65 @@ function getWeekendSuggestion(hyroxDay: HyroxDay, checkIns: Record<string, Check
   };
 }
 
-function WeekendPlanner({ hyroxDay, onChange, checkIns }: { hyroxDay: HyroxDay; onChange: (day: HyroxDay) => void; checkIns: Record<string, CheckIn> }) {
-  const suggestion = getWeekendSuggestion(hyroxDay, checkIns);
+function WeekendPlanner({
+  sessions,
+  hyroxDay,
+  onChange,
+  checkIns,
+  completedSessionIds,
+}: {
+  sessions: Session[];
+  hyroxDay: HyroxDay;
+  onChange: (day: HyroxDay) => void;
+  checkIns: Record<string, CheckIn>;
+  completedSessionIds: ReadonlySet<string>;
+}) {
+  const raceSession = sessions.find((session) => session.kind === "race");
+  if (raceSession) {
+    return (
+      <section className="mt-4 grid border border-ink bg-sheet xl:grid-cols-[minmax(0,1fr)_minmax(16rem,0.85fr)]" aria-labelledby="race-weekend-heading">
+        <div className="p-4 sm:p-5">
+          <p className="font-display text-xs font-semibold uppercase text-coral">Race weekend · HYROX locked</p>
+          <h3 id="race-weekend-heading" className="mt-2 font-display text-xl font-semibold text-balance">{raceSession.title}</h3>
+          <p className="mt-1 text-sm text-ink/55">{formatThaiWeekdayDate(raceSession.plannedFor, { weekday: "short" })} · {raceSession.detail}</p>
+        </div>
+        <div className="border-t border-ink bg-ink p-4 text-sheet sm:p-5 xl:border-l xl:border-t-0">
+          <p className="font-display text-xs font-semibold uppercase text-coral">Safety override</p>
+          <p className="mt-2 text-sm leading-6 text-pretty text-sheet/70">ระบบพัก HYROX ในสัปดาห์แข่ง เพื่อไม่วาง hard stimulus ทับวัน race หรือวันฟื้นตัว</p>
+        </div>
+      </section>
+    );
+  }
+
+  const suggestion = getWeekendSuggestion(hyroxDay, checkIns, sessions);
+  const saturdaySession = sessions[5];
+  const sundaySession = sessions[6];
+  const weekendLocked = Boolean(
+    (saturdaySession && completedSessionIds.has(saturdaySession.id))
+    || (sundaySession && completedSessionIds.has(sundaySession.id)),
+  );
   const options: Array<{ value: HyroxDay; day: string; detail: string }> = [
-    { value: "sat", day: "เสาร์", detail: "16:10 · ตัวเลือกที่ชอบ" },
-    { value: "sun", day: "อาทิตย์", detail: "สลับเมื่อจำเป็น" },
+    { value: "sat", day: "เสาร์", detail: `${saturdaySession ? formatThaiDate(saturdaySession.plannedFor, { includeYear: false }) : ""} · 16:10` },
+    { value: "sun", day: "อาทิตย์", detail: `${sundaySession ? formatThaiDate(sundaySession.plannedFor, { includeYear: false }) : ""} · คลาส 60 นาที` },
   ];
 
   return (
-    <section className="mt-4 grid border border-ink/20 bg-sheet lg:grid-cols-[minmax(0,1fr)_minmax(16rem,0.85fr)]" aria-labelledby="weekend-planner-heading">
+    <section className="mt-4 grid border border-ink/20 bg-sheet xl:grid-cols-[minmax(0,1fr)_minmax(16rem,0.85fr)]" aria-labelledby="weekend-planner-heading">
       <fieldset className="grid gap-3 p-4 sm:p-5">
         <legend id="weekend-planner-heading" className="px-1 font-display text-xs font-semibold uppercase text-ink/45">เลือกวัน HYROX สัปดาห์นี้</legend>
+        {weekendLocked && <p id="weekend-plan-lock" className="text-xs text-ink/55">ล็อกวันแล้ว เพราะมีผลการซ้อมของสุดสัปดาห์นี้</p>}
         <div className="grid gap-2 sm:grid-cols-2">
           {options.map((option) => {
             const selected = hyroxDay === option.value;
             return (
-              <label key={option.value} className={cn("relative flex min-h-16 cursor-pointer items-center justify-between gap-3 border px-4 outline-none", selected ? "border-ink bg-ink text-sheet" : "border-ink/20 bg-paper hover:bg-fog")}>
+              <label key={option.value} className={cn("relative flex min-h-16 items-center justify-between gap-3 border px-4 outline-none", selected ? "border-ink bg-ink text-sheet" : "border-ink/20 bg-paper hover:bg-fog", weekendLocked && !selected ? "cursor-not-allowed opacity-50" : "cursor-pointer")}>
                 <input
                   type="radio"
                   name="hyrox-day"
                   value={option.value}
                   checked={selected}
+                  disabled={weekendLocked && !selected}
+                  aria-describedby={weekendLocked ? "weekend-plan-lock" : undefined}
                   onChange={() => onChange(option.value)}
                   className="peer sr-only"
                 />
@@ -851,7 +1853,7 @@ function WeekendPlanner({ hyroxDay, onChange, checkIns }: { hyroxDay: HyroxDay; 
         </div>
       </fieldset>
 
-      <div className="border-t border-ink/20 bg-fog p-4 sm:p-5 lg:border-l lg:border-t-0" aria-live="polite">
+      <div className="border-t border-ink/20 bg-fog p-4 sm:p-5 xl:border-l xl:border-t-0" aria-live="polite">
         <div className="flex items-center gap-2 text-coral">
           <Sparkles aria-hidden="true" className="size-4" />
           <p className="font-display text-xs font-semibold uppercase">{suggestion.label}</p>
@@ -863,7 +1865,7 @@ function WeekendPlanner({ hyroxDay, onChange, checkIns }: { hyroxDay: HyroxDay; 
   );
 }
 
-function RLRFFramework({ targets }: { targets: TrainingTargets }) {
+function RLRFFramework({ targets, hyroxDay, phaseTitle }: { targets: TrainingTargets; hyroxDay: HyroxDay; phaseTitle: string | null }) {
   const keyRuns = [
     {
       number: "01",
@@ -881,7 +1883,7 @@ function RLRFFramework({ targets }: { targets: TrainingTargets }) {
     },
     {
       number: "03",
-      day: "อาทิตย์",
+      day: hyroxDay === "sat" ? "อาทิตย์" : "เสาร์",
       title: "Long Run",
       detail: "สร้าง endurance สำหรับ Half Marathon",
       target: targets.paces
@@ -892,24 +1894,24 @@ function RLRFFramework({ targets }: { targets: TrainingTargets }) {
 
   return (
     <section className="mt-10 border border-ink bg-sheet" aria-labelledby="rlrf-framework-heading">
-      <div className="grid border-b border-ink lg:grid-cols-[minmax(0,1.2fr)_minmax(20rem,0.8fr)]">
+      <div className="grid border-b border-ink xl:grid-cols-[minmax(0,1.2fr)_minmax(20rem,0.8fr)]">
         <div className="p-6 sm:p-8">
           <p className="font-display text-xs font-semibold uppercase text-coral">Run Less, Run Faster · FIRST 3+2</p>
           <h3 id="rlrf-framework-heading" className="mt-2 font-display text-3xl font-semibold text-balance">ทุก Run ต้องมีหน้าที่ แต่ HYROX ต้องนับเป็นงานหนักด้วย</h3>
           <p className="mt-3 max-w-2xl text-sm leading-6 text-pretty text-ink/55">ต้นฉบับใช้ 3 Key Runs และ aerobic cross-training 2 วัน ส่วนแผนนี้ใช้หลักเดียวกันแต่ไม่คัดลอกตาราง pace จากหนังสือ—เป้าหมายจะมาจาก benchmark และ Threshold ของคุณ</p>
         </div>
         <div className="bg-ink p-6 text-sheet sm:p-8">
-          <p className="font-display text-xs font-semibold uppercase text-coral">Current adaptation · Return phase</p>
+          <p className="font-display text-xs font-semibold uppercase text-coral">Current adaptation · {phaseTitle || "outside plan"}</p>
           <ul className="mt-4 grid gap-3 text-sm text-sheet/75">
             <li className="flex gap-3"><span className="text-coral">01</span><span>Speed และ Tempo สลับกัน ไม่ทำคู่ทุกสัปดาห์</span></li>
-            <li className="flex gap-3"><span className="text-coral">02</span><span>HYROX เสาร์นับเป็น hard stimulus ไม่ใช่ recovery cross-training</span></li>
-            <li className="flex gap-3"><span className="text-coral">03</span><span>Long Run อาทิตย์เป็น conditional ตาม check-in หลัง HYROX</span></li>
+            <li className="flex gap-3"><span className="text-coral">02</span><span>HYROX {hyroxDay === "sat" ? "เสาร์" : "อาทิตย์"} นับเป็น hard stimulus ไม่ใช่ recovery cross-training</span></li>
+            <li className="flex gap-3"><span className="text-coral">03</span><span>{hyroxDay === "sat" ? "Long Run อาทิตย์เป็น conditional ตาม check-in หลัง HYROX" : "Long Run เสาร์ต้องคุม Easy เพื่อไม่สะสมความล้าก่อน HYROX อาทิตย์"}</span></li>
             <li className="flex gap-3"><span className="text-coral">04</span><span>พุธเป็น Recovery optional และไม่ถือเป็น Key Run</span></li>
           </ul>
         </div>
       </div>
 
-      <div className="grid gap-px bg-ink lg:grid-cols-3">
+      <div className="grid gap-px bg-ink xl:grid-cols-3">
         {keyRuns.map((run) => (
           <article key={run.number} className="bg-sheet p-5 sm:p-6">
             <div className="flex items-center justify-between gap-3">
@@ -931,22 +1933,300 @@ function RLRFFramework({ targets }: { targets: TrainingTargets }) {
   );
 }
 
-function PlanView({ sessions, targets, hyroxDay, setHyroxDay, checkIns, onSaveCheckIn }: { sessions: Session[]; targets: TrainingTargets; hyroxDay: HyroxDay; setHyroxDay: (day: HyroxDay) => void; checkIns: Record<string, CheckIn>; onSaveCheckIn: (sessionId: string, value: CheckIn) => Promise<void> }) {
-  const phases = [
-    { number: "01", date: "20 ก.ค.–16 ส.ค.", title: "Return to run", detail: "สร้างความสม่ำเสมอ 3 วันวิ่ง โดยไม่เจ็บ", active: true },
-    { number: "02", date: "17 ส.ค.–13 ก.ย.", title: "Aerobic base", detail: "ขยับ long run สู่ 75–90 นาที และเตรียมรับ Key Run โดยไม่เพิ่มวันหนัก", active: false },
-    { number: "03", date: "14 ก.ย.–18 ต.ค.", title: "RLRF · speed / tempo rotation", detail: "สลับ Key Run 1 และ 2 รายสัปดาห์ เพราะ HYROX นับเป็น hard stimulus", active: false },
-    { number: "04", date: "19–25 ต.ค.", title: "Saucony test week", detail: "ลดโหลดและใช้ 10.6K เป็น benchmark ไม่ใช่ A Race", active: false },
-    { number: "05", date: "26 ต.ค.–22 พ.ย.", title: "Half marathon specific", detail: "Long run, HM effort และความทนทานช่วงท้าย", active: false },
-    { number: "06", date: "23–28 พ.ย.", title: "Race B taper", detail: "ลดความล้าและใช้ ATM เป็น dress rehearsal", active: false },
-    { number: "07", date: "29 พ.ย.–6 ธ.ค.", title: "Absorb & recover", detail: "ฟื้นจาก Race B โดยรักษาความถี่แต่ลดโหลด", active: false },
-    { number: "08", date: "7–20 ธ.ค.", title: "Bangsaen sharpen + taper", detail: "จำลอง effort เนินสั้น ๆ แล้วเข้าสู่ Race A อย่างสด", active: false },
-  ];
+function MorningPlanDecision({ readiness }: { readiness: DailyReadiness }) {
+  const suggestion = getReadinessSuggestion(readiness);
+  return (
+    <section
+      className={cn(
+        "mt-4 grid gap-4 border p-5 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center",
+        suggestion.level === "hold" && "border-coral bg-coral text-ink",
+        suggestion.level === "adjust" && "border-ink bg-ink text-sheet",
+        suggestion.level === "check" && "border-ink/25 bg-fog text-ink",
+        suggestion.level === "go" && "border-moss bg-moss text-sheet",
+      )}
+      aria-live="polite"
+    >
+      <div>
+        <p className="font-display text-xs font-semibold uppercase opacity-70">Morning decision layer</p>
+        <h4 className="mt-1 font-display text-xl font-semibold text-balance">{suggestion.title}</h4>
+        <p className="mt-2 text-sm leading-6 text-pretty opacity-80">{suggestion.action}</p>
+      </div>
+      <div className="border border-current/25 px-4 py-3 text-center">
+        <p className="font-display text-2xl font-semibold tabular-nums">{readiness.readinessScore ?? "—"}</p>
+        <p className="text-xs opacity-70">วันนี้ · ไม่เขียนทับตารางฐาน</p>
+      </div>
+    </section>
+  );
+}
+
+function AdaptivePlanReview({
+  proposal,
+  decision,
+  onDecision,
+}: {
+  proposal: AdaptivePlanProposal;
+  decision: PersistedAdaptivePlan | null;
+  onDecision: (status: AdaptivePlanStatus) => void | Promise<void>;
+}) {
+  const status = decision?.status ?? null;
+  const [pendingDecision, setPendingDecision] = useState<AdaptivePlanStatus | null>(null);
+  const [decisionError, setDecisionError] = useState("");
+
+  async function runDecision(nextStatus: AdaptivePlanStatus) {
+    if (pendingDecision) return;
+    setPendingDecision(nextStatus);
+    setDecisionError("");
+    try {
+      await onDecision(nextStatus);
+    } catch (error) {
+      setDecisionError(error instanceof Error ? error.message : "บันทึกการปรับแผนไม่สำเร็จ");
+    } finally {
+      setPendingDecision(null);
+    }
+  }
+
+  if (!proposal.actionable) {
+    return (
+      <section className="mt-4 border border-ink/20 bg-sheet" aria-labelledby="adaptive-review-heading">
+        <div className="grid gap-5 border-b border-ink/15 p-5 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center sm:p-6">
+          <div>
+            <p className="font-display text-xs font-semibold uppercase text-coral">Adaptive coach · monitoring</p>
+            <h4 id="adaptive-review-heading" className="mt-1 font-display text-xl font-semibold text-balance">
+              แผนยังเดิม เพราะหลักฐานยังไม่พอ
+            </h4>
+            <p className="mt-2 text-sm leading-6 text-pretty text-ink/60">{proposal.summary}</p>
+          </div>
+          <span className="w-fit border border-ink/20 px-3 py-2 text-xs tabular-nums">
+            Confidence {proposal.confidence}%
+          </span>
+        </div>
+        <div className="grid gap-px bg-ink/15 sm:grid-cols-3">
+          <div className="bg-sheet p-5">
+            <p className="font-display text-xs font-semibold uppercase text-ink/45">Workout insight</p>
+            <p className="mt-2 text-sm font-semibold tabular-nums">{proposal.sourceActivityIds.length} กิจกรรมพร้อมใช้</p>
+            <p className="mt-1 text-xs leading-5 text-pretty text-ink/50">วิเคราะห์โหลดและ effort แล้ว แต่ไม่แก้ session ที่ผ่านมา</p>
+          </div>
+          <div className="bg-sheet p-5">
+            <p className="font-display text-xs font-semibold uppercase text-ink/45">Mileage insight</p>
+            <p className="mt-2 text-sm font-semibold">รอแนวโน้ม Easy / Long</p>
+            <p className="mt-1 text-xs leading-5 text-pretty text-ink/50">
+              {proposal.missingInputs.find((item) => item.startsWith("Easy/Long")) ?? "ข้อมูล volume เพียงพอแล้ว"}
+            </p>
+          </div>
+          <div className="bg-sheet p-5">
+            <p className="font-display text-xs font-semibold uppercase text-ink/45">Pace insight</p>
+            <p className="mt-2 text-sm font-semibold">ยังไม่เปลี่ยน pace target</p>
+            <p className="mt-1 text-xs leading-5 text-pretty text-ink/50">
+              {proposal.missingInputs.find((item) => item.startsWith("Quality")) ?? "กำลังตรวจความสม่ำเสมอของงานเร็ว"}
+            </p>
+          </div>
+        </div>
+        {proposal.missingInputs.length > 0 && (
+          <div className="flex flex-wrap gap-2 border-t border-ink/15 p-5 text-xs text-ink/55 sm:px-6">
+            <span className="font-medium text-ink">ข้อมูลที่ยังขาด</span>
+            {proposal.missingInputs.map((input) => (
+              <span key={input} className="border border-ink/15 px-2 py-1">{input}</span>
+            ))}
+          </div>
+        )}
+      </section>
+    );
+  }
+
+  const accepted = status === "accepted";
+  const closed = status === "dismissed" || status === "reverted";
+  return (
+    <section
+      className={cn(
+        "mt-4 border",
+        accepted ? "border-moss bg-moss text-sheet" : closed ? "border-ink/20 bg-fog" : "border-ink bg-sheet",
+      )}
+      aria-labelledby="adaptive-review-heading"
+      aria-live="polite"
+    >
+      <div className="grid gap-5 border-b border-current/15 p-5 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start sm:p-6">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <p className={cn("font-display text-xs font-semibold uppercase", accepted ? "text-coral" : "text-coral")}>
+              Adaptive revision · {adaptiveDecisionLabel(status)}
+            </p>
+            {proposal.safetyLocked && (
+              <span className="inline-flex items-center gap-1 border border-current/25 px-2 py-0.5 text-xs">
+                <ShieldCheck aria-hidden="true" className="size-3.5" />
+                Safety gate
+              </span>
+            )}
+          </div>
+          <h4 id="adaptive-review-heading" className="mt-2 font-display text-2xl font-semibold text-balance">
+            {closed ? "คงแผนเดิมสำหรับข้อมูลชุดนี้" : proposal.title}
+          </h4>
+          <p className="mt-2 max-w-3xl text-sm leading-6 text-pretty opacity-70">{proposal.summary}</p>
+        </div>
+        <div className="grid grid-cols-2 gap-px border border-current/20 bg-current/20 text-center">
+          <div className={cn("px-4 py-3", accepted ? "bg-moss" : closed ? "bg-fog" : "bg-sheet")}>
+            <p className="font-display text-xl font-semibold tabular-nums">{proposal.changes.length}</p>
+            <p className="text-xs opacity-60">session</p>
+          </div>
+          <div className={cn("px-4 py-3", accepted ? "bg-moss" : closed ? "bg-fog" : "bg-sheet")}>
+            <p className="font-display text-xl font-semibold tabular-nums">{proposal.confidence}%</p>
+            <p className="text-xs opacity-60">confidence</p>
+          </div>
+        </div>
+      </div>
+
+      {!closed && (
+        <div className="divide-y divide-current/15">
+          {proposal.changes.map((change) => (
+            <article key={change.sessionId} className="grid gap-4 p-5 sm:grid-cols-[10rem_minmax(0,1fr)] sm:p-6">
+              <div>
+                <p className="text-xs tabular-nums opacity-55">
+                  {formatThaiWeekdayDate(change.plannedFor, { weekday: "short" })}
+                </p>
+                <h5 className="mt-1 font-display text-lg font-semibold">{change.title}</h5>
+              </div>
+              <div className="grid gap-px border border-current/20 bg-current/15 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] md:items-stretch">
+                <div className="bg-sheet p-4 text-ink">
+                  <p className="text-xs opacity-50">ก่อน</p>
+                  <p className="mt-1 text-sm font-medium tabular-nums">{formatPrescription(change.before)}</p>
+                </div>
+                <div className={cn("grid min-h-10 place-items-center px-3", accepted ? "bg-moss" : "bg-fog")}>
+                  <ChevronRight aria-hidden="true" className="size-4 md:rotate-0 rotate-90" />
+                </div>
+                <div className={cn("p-4", accepted ? "bg-moss" : "bg-coral/15")}>
+                  <p className="text-xs opacity-50">หลัง</p>
+                  <p className="mt-1 text-sm font-semibold tabular-nums">{formatPrescription(change.after)}</p>
+                </div>
+              </div>
+              <div className="sm:col-start-2">
+                {change.reasons.map((reason) => (
+                  <p key={`${change.sessionId}:${reason.code}`} className="text-xs leading-5 text-pretty opacity-60">
+                    เพราะ {reason.message}
+                  </p>
+                ))}
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+
+      <div className="border-t border-current/15 p-5 sm:px-6">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-xs leading-5 text-pretty opacity-60">
+            ใช้กิจกรรม {proposal.sourceActivityIds.length} รายการ · ไม่แตะ session ที่จบแล้วหรือถูกล็อก
+          </p>
+          <div className="flex flex-col gap-2 sm:flex-row" aria-busy={pendingDecision !== null}>
+            {accepted ? (
+              <button
+                type="button"
+                onClick={() => void runDecision("reverted")}
+                disabled={pendingDecision !== null}
+                className="inline-flex min-h-11 items-center justify-center gap-2 border border-sheet/30 px-4 text-sm font-semibold outline-none hover:bg-sheet/10 focus-visible:ring-2 focus-visible:ring-coral"
+              >
+                <RotateCcw aria-hidden="true" className="size-4" />
+                {pendingDecision === "reverted" ? "กำลังย้อนกลับ…" : "ย้อนกลับแผนเดิม"}
+              </button>
+            ) : closed ? (
+              <button
+                type="button"
+                onClick={() => void runDecision("proposed")}
+                disabled={pendingDecision !== null}
+                className="inline-flex min-h-11 items-center justify-center gap-2 border border-ink/25 bg-sheet px-4 text-sm font-semibold text-ink outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <RotateCcw aria-hidden="true" className="size-4" />
+                {pendingDecision === "proposed" ? "กำลังเปิดข้อเสนอ…" : "พิจารณาข้อเสนอนี้อีกครั้ง"}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void runDecision("dismissed")}
+                  disabled={pendingDecision !== null}
+                  className="min-h-11 border border-ink/25 px-4 text-sm font-semibold outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {pendingDecision === "dismissed" ? "กำลังบันทึก…" : "คงแผนเดิม"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void runDecision("accepted")}
+                  disabled={pendingDecision !== null}
+                  className="inline-flex min-h-11 items-center justify-center gap-2 bg-ink px-4 text-sm font-semibold text-sheet outline-none hover:bg-moss focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <Check aria-hidden="true" className="size-4" />
+                  {pendingDecision === "accepted" ? "กำลังใช้แผน…" : "ใช้แผนที่ปรับ"}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+        {decisionError && (
+          <p className="mt-3 border-l-4 border-coral bg-coral/10 px-3 py-2 text-sm text-current" role="alert">
+            {decisionError}
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function PlanView({
+  today,
+  sessions,
+  targets,
+  hyroxDay,
+  setHyroxDay,
+  checkIns,
+  completedSessionIds,
+  activityActualsBySession,
+  onSaveCheckIn,
+  morningReadiness,
+  adaptiveProposal,
+  adaptiveDecision,
+  lockedSessionIds,
+  onAdaptiveDecision,
+  onToggleSessionLock,
+}: {
+  today: IsoDate;
+  sessions: Session[];
+  targets: TrainingTargets;
+  hyroxDay: HyroxDay;
+  setHyroxDay: (day: HyroxDay) => void;
+  checkIns: Record<string, CheckIn>;
+  completedSessionIds: ReadonlySet<string>;
+  activityActualsBySession: ReadonlyMap<string, ActivityActuals>;
+  onSaveCheckIn: (sessionId: string, value: CheckIn) => Promise<void>;
+  morningReadiness: DailyReadiness | null;
+  adaptiveProposal: AdaptivePlanProposal;
+  adaptiveDecision: PersistedAdaptivePlan | null;
+  lockedSessionIds: ReadonlySet<string>;
+  onAdaptiveDecision: (status: AdaptivePlanStatus) => void | Promise<void>;
+  onToggleSessionLock: (sessionId: string, locked: boolean) => void;
+}) {
+  const calendarNow = bangkokNoon(today);
+  const phases = getTrainingPhases(calendarNow);
+  const races = getRaceCountdowns(calendarNow);
+  const weekLabel = formatThaiWeekRange(today, { includeYear: false });
+  const activePhaseTitle = phases.find((phase) => phase.status === "active")?.title ?? null;
+  const plannedRunCount = sessions.filter(
+    (session) =>
+      ["easy", "long", "quality", "race"].includes(session.kind)
+      && session.prescription.execution === "scheduled",
+  ).length;
+  const optionalRecoveryCount = sessions.filter(
+    (session) =>
+      session.kind === "easy"
+      && session.prescription.execution === "optional",
+  ).length;
+  const conditionalLongCount = sessions.filter(
+    (session) =>
+      session.kind === "long"
+      && session.prescription.execution === "optional",
+  ).length;
+  const plannedHyroxCount = sessions.filter((session) => session.kind === "hyrox").length;
 
   return (
     <div className="px-5 py-6 sm:px-8 lg:px-10 lg:py-8">
       <div className="max-w-6xl">
-        <div className="grid gap-6 border-b border-ink pb-8 lg:grid-cols-[minmax(0,1fr)_22rem] lg:items-end">
+        <div className="grid gap-6 border-b border-ink pb-8 xl:grid-cols-[minmax(0,1fr)_22rem] xl:items-end">
           <div>
             <p className="font-display text-xs font-semibold uppercase text-coral">22 weeks · one target</p>
             <h2 className="mt-3 max-w-3xl font-display text-4xl font-semibold text-balance sm:text-5xl">ไม่ซ้อม Sub‑2 ตั้งแต่วันแรก แต่สร้างคนที่วิ่ง Sub‑2 ได้</h2>
@@ -956,32 +2236,32 @@ function PlanView({ sessions, targets, hyroxDay, setHyroxDay, checkIns, onSaveCh
 
         <div className="grid divide-y divide-ink/20 border-b border-ink/20">
           {phases.map((phase) => (
-            <div key={phase.number} className={cn("grid gap-4 py-6 sm:grid-cols-[4rem_10rem_minmax(0,1fr)_auto] sm:items-center", !phase.active && "text-ink/45")}>
+            <div key={phase.id} className={cn("grid min-w-0 gap-4 py-6 md:grid-cols-[4rem_10rem_minmax(0,1fr)_auto] md:items-center", phase.status === "upcoming" && "text-ink/45", phase.status === "past" && "text-ink/60")}>
               <span className="font-display text-2xl font-semibold tabular-nums">{phase.number}</span>
-              <span className="text-sm">{phase.date}</span>
+              <span className="text-sm tabular-nums">{formatThaiDateRange(phase.startDate, phase.endDate, { month: "short", includeYear: false })}</span>
               <div>
                 <p className="font-display text-xl font-semibold">{phase.title}</p>
                 <p className="mt-1 text-sm text-pretty">{phase.detail}</p>
               </div>
-              <span className={cn("w-fit px-2.5 py-1 text-xs font-medium", phase.active ? "bg-coral text-ink" : "border border-ink/20")}>
-                {phase.active ? "กำลังฝึก" : "ล็อกอยู่"}
+              <span className={cn("w-fit px-2.5 py-1 text-xs font-medium", phase.status === "active" ? "bg-coral text-ink" : "border border-ink/20")}>
+                {phase.status === "active" ? "กำลังฝึก" : phase.status === "past" ? "ผ่านแล้ว" : "ล็อกอยู่"}
               </span>
             </div>
           ))}
         </div>
 
-        <RLRFFramework targets={targets} />
+        <RLRFFramework targets={targets} hyroxDay={hyroxDay} phaseTitle={activePhaseTitle} />
 
         <section className="mt-10" aria-labelledby="race-ladder-heading">
           <div className="flex items-end justify-between gap-4">
             <div><p className="font-display text-xs font-semibold uppercase text-coral">Race ladder</p><h3 id="race-ladder-heading" className="mt-1 font-display text-2xl font-semibold">สามสนาม สามหน้าที่</h3></div>
             <p className="hidden text-sm text-ink/50 sm:block">จาก benchmark → rehearsal → goal</p>
           </div>
-          <div className="mt-4 grid gap-px border border-ink bg-ink lg:grid-cols-3">
+          <div className="mt-4 grid gap-px border border-ink bg-ink xl:grid-cols-3">
             {races.map((race) => (
-              <article key={race.name} className="bg-sheet p-5 sm:p-6">
-                <div className="flex items-start justify-between gap-3"><span className="bg-coral px-2 py-1 font-display text-xs font-semibold uppercase">{race.role}</span><span className="font-display text-sm font-semibold tabular-nums">อีก {race.days} วัน</span></div>
-                <p className="mt-6 text-sm text-ink/50">{race.date} · {race.distance}</p>
+              <article key={race.id} className="bg-sheet p-5 sm:p-6">
+                <div className="flex items-start justify-between gap-3"><span className="bg-coral px-2 py-1 font-display text-xs font-semibold uppercase">{race.role}</span><span className="font-display text-sm font-semibold tabular-nums">{race.status === "today" ? "วันนี้" : race.status === "past" ? `ผ่านมา ${Math.abs(race.daysUntil)} วัน` : `อีก ${race.daysUntil} วัน`}</span></div>
+                <p className="mt-6 text-sm text-ink/50">{formatThaiDate(race.date)} · {race.distance}</p>
                 <h4 className="mt-1 font-display text-xl font-semibold text-balance">{race.name}</h4>
                 <p className="mt-3 text-sm text-pretty text-ink/60">{race.purpose}</p>
               </article>
@@ -991,16 +2271,60 @@ function PlanView({ sessions, targets, hyroxDay, setHyroxDay, checkIns, onSaveCh
 
         <div className="mt-10">
           <div className="flex items-end justify-between gap-4">
-            <div><p className="font-display text-xs font-semibold uppercase text-ink/45">20–26 กรกฎาคม</p><h3 className="mt-1 font-display text-2xl font-semibold">สัปดาห์นี้</h3></div>
-            <p className="text-sm text-ink/55">Run 125–135 นาที · HYROX 1 ครั้ง</p>
+            <div><p className="font-display text-xs font-semibold uppercase tabular-nums text-ink/45">{weekLabel}</p><h3 className="mt-1 font-display text-2xl font-semibold">สัปดาห์นี้</h3></div>
+            <p className="text-sm tabular-nums text-ink/55">
+              วิ่งหลัก {plannedRunCount} ครั้ง
+              {conditionalLongCount ? ` · Long conditional ${conditionalLongCount} ครั้ง` : ""}
+              {optionalRecoveryCount ? ` · Recovery optional ${optionalRecoveryCount} ครั้ง` : ""}
+              {" · "}
+              {plannedHyroxCount ? `HYROX ${plannedHyroxCount} ครั้ง` : "พัก HYROX"}
+            </p>
           </div>
-          <WeekendPlanner hyroxDay={hyroxDay} onChange={setHyroxDay} checkIns={checkIns} />
+          <AdaptivePlanReview
+            proposal={adaptiveProposal}
+            decision={adaptiveDecision}
+            onDecision={onAdaptiveDecision}
+          />
+          {morningReadiness && <MorningPlanDecision readiness={morningReadiness} />}
+          <WeekendPlanner sessions={sessions} hyroxDay={hyroxDay} onChange={setHyroxDay} checkIns={checkIns} completedSessionIds={completedSessionIds} />
           <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20">
             {sessions.map((session) => (
-              <div key={session.id} className="flex items-center gap-3">
-                <div className="min-w-0 flex-1"><SessionRow session={session} complete={Boolean(checkIns[session.id])} /></div>
-                {(session.kind === "easy" || session.kind === "long" || session.kind === "hyrox") && (
-                  <CheckInDialog session={session} existing={checkIns[session.id]} onSave={(value) => onSaveCheckIn(session.id, value)}>
+              <div key={session.id} className="flex flex-wrap items-center justify-end gap-2 py-1 sm:flex-nowrap sm:gap-3 sm:py-0">
+                <div className="min-w-0 basis-full sm:basis-auto sm:flex-1"><SessionRow session={session} complete={completedSessionIds.has(session.id)} isToday={session.plannedFor === today} /></div>
+                {session.kind !== "rest"
+                  && session.kind !== "hyrox"
+                  && session.kind !== "race"
+                  && session.plannedFor >= today
+                  && !completedSessionIds.has(session.id)
+                  && !session.adaptation && (
+                    <button
+                      type="button"
+                      aria-pressed={lockedSessionIds.has(session.id)}
+                      aria-label={`${lockedSessionIds.has(session.id) ? "ปลดล็อก" : "ล็อก"} ${session.title}`}
+                      onClick={() => onToggleSessionLock(session.id, !lockedSessionIds.has(session.id))}
+                      className={cn(
+                        "grid size-11 shrink-0 place-items-center border outline-none focus-visible:ring-2 focus-visible:ring-coral",
+                        lockedSessionIds.has(session.id)
+                          ? "border-ink bg-ink text-sheet hover:bg-moss"
+                          : "border-ink/20 bg-sheet text-ink/55 hover:bg-fog hover:text-ink",
+                      )}
+                    >
+                      {lockedSessionIds.has(session.id)
+                        ? <LockKeyhole aria-hidden="true" className="size-4" />
+                        : <UnlockKeyhole aria-hidden="true" className="size-4" />}
+                    </button>
+                  )}
+                {(session.kind === "hyrox" || session.kind === "race") && session.plannedFor >= today && (
+                  <div
+                    className="grid size-11 shrink-0 place-items-center border border-ink/20 bg-fog text-ink/45"
+                    aria-label={`${session.title} ล็อกโดยโครงสร้างแผน`}
+                    title="ล็อกโดยโครงสร้างแผน"
+                  >
+                    <LockKeyhole aria-hidden="true" className="size-4" />
+                  </div>
+                )}
+                {session.kind !== "rest" && session.plannedFor <= today && (
+                  <CheckInDialog session={session} existing={checkIns[session.id]} objectiveActuals={activityActualsBySession.get(session.id)} onSave={(value) => onSaveCheckIn(session.id, value)}>
                     <button type="button" className="grid size-11 shrink-0 place-items-center border border-ink/20 bg-sheet outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral" aria-label={`เช็กอิน ${session.title}`}>
                       <Plus aria-hidden="true" className="size-5" />
                     </button>
@@ -1015,100 +2339,45 @@ function PlanView({ sessions, targets, hyroxDay, setHyroxDay, checkIns, onSaveCh
   );
 }
 
-function UploadView({ uploads, onUpload, cloudEnabled }: { uploads: UploadRecord[]; onUpload: (files: File[]) => Promise<void>; cloudEnabled: boolean }) {
-  const inputRef = useRef<HTMLInputElement>(null);
-  const [dragging, setDragging] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [error, setError] = useState("");
+type ProfileViewProps = {
+  today: IsoDate;
+  metrics: AthleteMetrics;
+  onSaveThreshold: (metrics: AthleteMetrics) => Promise<void>;
+  onSaveBenchmark: (metrics: AthleteMetrics) => Promise<void>;
+  targets: TrainingTargets;
+  stravaConnection: StravaConnection | null;
+  stravaAnalysisStats: StravaAnalysisStats;
+  stravaOperation: StravaOperation;
+  stravaError: string;
+  onConnectStrava: () => Promise<void>;
+  onSyncStrava: () => Promise<StravaSyncResult>;
+  onDisconnectStrava: () => Promise<void>;
+  onOpenActivities: () => void;
+  onSignOut?: () => void;
+};
 
-  async function handleFiles(files: FileList | null) {
-    if (!files?.length) return;
-    const accepted = Array.from(files).filter((file) => /\.(fit|gpx|tcx)$/i.test(file.name));
-    if (!accepted.length) {
-      setError("รองรับเฉพาะไฟล์ FIT, GPX และ TCX");
-      return;
-    }
-    setUploading(true);
-    setError("");
-    try {
-      await onUpload(accepted);
-      toast.success(cloudEnabled ? `อัปโหลดขึ้น private storage แล้ว ${accepted.length} ไฟล์` : `รับไฟล์ใน Preview แล้ว ${accepted.length} ไฟล์`);
-      if (inputRef.current) inputRef.current.value = "";
-    } catch (nextError) {
-      setError(nextError instanceof Error ? nextError.message : "อัปโหลดไฟล์ไม่สำเร็จ");
-    } finally {
-      setUploading(false);
-    }
-  }
-
-  return (
-    <div className="px-5 py-6 sm:px-8 lg:px-10 lg:py-8">
-      <div className="mx-auto max-w-5xl">
-        <section className="grid border border-ink bg-sheet lg:grid-cols-[minmax(0,1fr)_19rem]">
-          <div
-            className={cn("grid min-h-80 place-items-center p-6 text-center outline-none sm:p-10", dragging && "bg-fog")}
-            onDragEnter={(event) => { event.preventDefault(); setDragging(true); }}
-            onDragOver={(event) => event.preventDefault()}
-            onDragLeave={() => setDragging(false)}
-            onDrop={(event) => { event.preventDefault(); setDragging(false); void handleFiles(event.dataTransfer.files); }}
-            aria-busy={uploading}
-          >
-            <div className="max-w-xl">
-              <div className="mx-auto grid size-16 place-items-center bg-coral"><FileUp aria-hidden="true" className="size-7" /></div>
-              <h2 className="mt-6 font-display text-3xl font-semibold text-balance">มีไฟล์เมื่อไร ค่อยโยนไว้ตรงนี้</h2>
-              <p className="mt-3 text-base leading-7 text-pretty text-ink/60">ไม่มีไฟล์ก็ใช้ตารางและ check‑in ได้ตามปกติ เมื่อมี FIT ระบบจะเก็บต้นฉบับใน private bucket เพื่อใช้วิเคราะห์ภายหลัง</p>
-              <input ref={inputRef} className="sr-only" type="file" accept=".fit,.gpx,.tcx" multiple onChange={(event) => void handleFiles(event.target.files)} />
-              <button type="button" disabled={uploading} onClick={() => inputRef.current?.click()} className="mt-7 min-h-12 bg-ink px-6 font-display text-sm font-semibold text-sheet outline-none hover:bg-moss focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-60">
-                {uploading ? "กำลังอัปโหลด…" : "เลือกไฟล์จากเครื่อง"}
-              </button>
-              <p className="mt-3 text-xs text-ink/40">FIT · GPX · TCX</p>
-              {error && <p role="alert" className="mt-4 border-l-4 border-coral bg-coral/10 px-4 py-3 text-left text-sm text-ink">{error}</p>}
-            </div>
-          </div>
-          <div className="border-t border-ink bg-ink p-6 text-sheet lg:border-l lg:border-t-0">
-            <p className="font-display text-xs font-semibold uppercase text-coral">ไม่ต้องมีไฟล์ก็เก็บได้</p>
-            <ul className="mt-6 grid gap-5 text-sm text-sheet/75">
-              <li className="flex gap-3"><Check aria-hidden="true" className="size-5 shrink-0 text-coral" /><span>ทำตามตารางหรือไม่</span></li>
-              <li className="flex gap-3"><Check aria-hidden="true" className="size-5 shrink-0 text-coral" /><span>RPE และอาการล้า</span></li>
-              <li className="flex gap-3"><Check aria-hidden="true" className="size-5 shrink-0 text-coral" /><span>ชั่วโมงนอน</span></li>
-              <li className="flex gap-3"><Check aria-hidden="true" className="size-5 shrink-0 text-coral" /><span>สัญญาณเจ็บ</span></li>
-            </ul>
-          </div>
-        </section>
-
-        <section className="mt-10">
-          <div className="flex items-end justify-between gap-4"><div><p className="font-display text-xs font-semibold uppercase text-ink/45">Private activity storage</p><h2 className="mt-1 font-display text-2xl font-semibold">ไฟล์ล่าสุด</h2></div><span className="text-sm text-ink/50">{uploads.length} ไฟล์</span></div>
-          {uploads.length === 0 ? (
-            <div className="mt-4 border-y border-ink/20 py-10 text-center">
-              <p className="font-medium">ยังไม่มีไฟล์กิจกรรม</p>
-              <p className="mt-1 text-sm text-ink/50">เริ่มจากตารางซ้อมก่อนได้ แล้วกลับมาเมื่อพร้อม</p>
-              <button type="button" onClick={() => inputRef.current?.click()} className="mt-5 min-h-11 text-sm font-medium underline decoration-ink/30 underline-offset-4 outline-none hover:decoration-ink focus-visible:ring-2 focus-visible:ring-coral">อัปโหลดไฟล์แรก</button>
-            </div>
-          ) : (
-            <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20">
-              {uploads.map((file, index) => (
-                <div key={`${file.name}-${file.uploadedAt}-${index}`} className="grid grid-cols-[2.5rem_minmax(0,1fr)_auto] items-center gap-4 py-4">
-                  <div className="grid size-10 place-items-center border border-ink/20 bg-sheet"><Activity aria-hidden="true" className="size-5" /></div>
-                  <div className="min-w-0"><p className="truncate text-sm font-medium">{file.name}</p><p className="text-xs text-ink/45">{(file.size / 1024).toFixed(0)} KB</p></div>
-                  <span className="bg-moss px-2 py-1 text-xs text-sheet">{file.status === "ready" ? "พร้อมวิเคราะห์" : "เก็บบน Cloud แล้ว"}</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-      </div>
-    </div>
-  );
-}
-
-function ProfileView({ metrics, onSaveThreshold, onSaveBenchmark, targets }: { metrics: AthleteMetrics; onSaveThreshold: (metrics: AthleteMetrics) => Promise<void>; onSaveBenchmark: (metrics: AthleteMetrics) => Promise<void>; targets: TrainingTargets }) {
-  const measuredDate = new Date(`${metrics.measuredAt}T00:00:00`);
-  const daysOld = Number.isNaN(measuredDate.getTime()) ? 0 : Math.max(0, Math.floor((Date.now() - measuredDate.getTime()) / 86400000));
+function ProfileView({
+  today,
+  metrics,
+  onSaveThreshold,
+  onSaveBenchmark,
+  targets,
+  stravaConnection,
+  stravaAnalysisStats,
+  stravaOperation,
+  stravaError,
+  onConnectStrava,
+  onSyncStrava,
+  onDisconnectStrava,
+  onOpenActivities,
+  onSignOut,
+}: ProfileViewProps) {
+  const measuredDate = isIsoDate(metrics.measuredAt) ? metrics.measuredAt : null;
+  const daysOld = measuredDate ? Math.max(0, differenceInIsoDateDays(measuredDate, today)) : 0;
   const freshnessLabel = daysOld <= 42 ? "ยังใช้เป็น baseline ได้" : "ควรทบทวนหรือทดสอบใหม่";
-  const formattedMeasuredDate = Number.isNaN(measuredDate.getTime())
-    ? metrics.measuredAt
-    : new Intl.DateTimeFormat("th-TH-u-ca-gregory", { day: "numeric", month: "short", year: "numeric" }).format(measuredDate);
+  const formattedMeasuredDate = measuredDate ? formatThaiDate(measuredDate) : metrics.measuredAt;
   const wattsPerKg = metrics.weightKg > 0 ? metrics.ltPower / metrics.weightKg : 0;
+  const profileRaces = getRaceCountdowns(bangkokNoon(today));
   const facts = [
     ["อายุ", "31 ปี"], ["เพศ", "ชาย"], ["ส่วนสูง / น้ำหนัก", `176 ซม. / ${metrics.weightKg} กก.`], ["VO₂Max", `${metrics.vo2Max}`],
     ["HRmax", `${metrics.hrMax} bpm`], ["LTHR", `${metrics.ltHr} bpm`], ["LT Pace", `${formatPace(metrics.ltPaceSeconds)} /กม.`], ["LT Power", `${metrics.ltPower} W · ${wattsPerKg.toFixed(2)} W/kg`], ["อุปกรณ์", "Forerunner 965 + HRM 600"],
@@ -1117,16 +2386,42 @@ function ProfileView({ metrics, onSaveThreshold, onSaveBenchmark, targets }: { m
   return (
     <div className="px-5 py-6 sm:px-8 lg:px-10 lg:py-8">
       <div className="max-w-5xl">
-        <section className="grid gap-px border border-ink bg-ink sm:grid-cols-2 lg:grid-cols-4">
-          {facts.map(([label, value]) => <div key={label} className="bg-sheet p-5"><p className="text-xs text-ink/45">{label}</p><p className="mt-2 font-display text-lg font-semibold tabular-nums">{value}</p></div>)}
+        {onSignOut && (
+          <div className="mb-5 flex items-center justify-between gap-4 border-b border-ink/20 pb-5 sm:hidden">
+            <div>
+              <p className="font-display text-xs font-semibold uppercase text-ink/45">บัญชีผู้ใช้</p>
+              <p className="mt-1 text-sm font-medium">ข้อมูลซิงก์กับ Supabase</p>
+            </div>
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="inline-flex min-h-11 items-center gap-2 border border-ink/25 bg-sheet px-4 text-sm font-semibold outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral"
+            >
+              <LogOut aria-hidden="true" className="size-4" />
+              ออกจากระบบ
+            </button>
+          </div>
+        )}
+        <section className="grid grid-cols-2 gap-px border border-ink bg-ink lg:grid-cols-4">
+          {facts.map(([label, value]) => <div key={label} className="min-w-0 bg-sheet p-4 sm:p-5"><p className="text-xs text-ink/45">{label}</p><p className="mt-2 break-words font-display text-base font-semibold tabular-nums sm:text-lg">{value}</p></div>)}
         </section>
+        <ConnectionsPanel
+          connection={stravaConnection}
+          analysisStats={stravaAnalysisStats}
+          operation={stravaOperation}
+          error={stravaError}
+          onConnect={onConnectStrava}
+          onSync={onSyncStrava}
+          onDisconnect={onDisconnectStrava}
+          onOpenActivities={onOpenActivities}
+        />
         <section className="mt-8" aria-labelledby="profile-races-heading">
           <div><p className="font-display text-xs font-semibold uppercase text-coral">2026 race calendar</p><h2 id="profile-races-heading" className="mt-1 font-display text-2xl font-semibold">สนามระหว่างทาง</h2></div>
           <div className="mt-4 divide-y divide-ink/15 border-y border-ink/20">
-            {races.map((race, index) => (
-              <div key={race.name} className="grid gap-3 py-5 sm:grid-cols-[6rem_9rem_minmax(0,1fr)_auto] sm:items-center">
+            {profileRaces.map((race, index) => (
+              <div key={race.id} className="grid min-w-0 gap-3 py-5 md:grid-cols-[6rem_9rem_minmax(0,1fr)_auto] md:items-center">
                 <span className="font-display text-xl font-semibold tabular-nums">{String(index + 1).padStart(2, "0")}</span>
-                <div><p className="text-sm font-medium">{race.date}</p><p className="text-xs text-ink/45">{race.distance}</p></div>
+                <div><p className="text-sm font-medium tabular-nums">{formatThaiDate(race.date)}</p><p className="text-xs text-ink/45">{race.distance}</p></div>
                 <div><p className="font-display text-lg font-semibold">{race.name}</p><p className="text-sm text-ink/50">{race.purpose}</p></div>
                 <span className={cn("w-fit px-2.5 py-1 text-xs font-medium", race.role === "Race A" ? "bg-coral text-ink" : "border border-ink/20")}>{race.role}</span>
               </div>
@@ -1135,13 +2430,13 @@ function ProfileView({ metrics, onSaveThreshold, onSaveBenchmark, targets }: { m
         </section>
 
         <section className="mt-8 grid gap-6 lg:grid-cols-2">
-          <div className="border border-ink bg-sheet p-6 sm:p-8">
+          <div className="min-w-0 border border-ink bg-sheet p-6 sm:p-8">
             <p className="font-display text-xs font-semibold uppercase text-coral">Primary goal</p>
-            <h2 className="mt-3 font-display text-3xl font-semibold">Bangsaen21 Sub‑2</h2>
+            <h2 className="mt-3 break-words font-display text-3xl font-semibold">Bangsaen21 Sub‑2</h2>
             <p className="mt-2 text-sm text-ink/55">20 ธันวาคม 2026 · A Race</p>
             <div className="mt-8 flex items-end justify-between border-t border-ink/15 pt-5"><span className="text-sm">เป้าหมายเวลา</span><strong className="font-display text-3xl font-semibold tabular-nums">1:59:59</strong></div>
           </div>
-          <div className="border border-ink/20 bg-moss p-6 text-sheet sm:p-8">
+          <div className="min-w-0 border border-ink/20 bg-moss p-6 text-sheet sm:p-8">
             <div className="flex items-start justify-between gap-4">
               <div>
                 <p className="font-display text-xs font-semibold uppercase text-coral">Data freshness</p>
@@ -1161,8 +2456,8 @@ function ProfileView({ metrics, onSaveThreshold, onSaveBenchmark, targets }: { m
           </div>
         </section>
 
-        <section className="mt-6 grid border border-ink bg-sheet lg:grid-cols-[minmax(0,0.72fr)_minmax(0,1.28fr)]" aria-labelledby="vdot-heading">
-          <div className="border-b border-ink p-6 sm:p-8 lg:border-b-0 lg:border-r">
+        <section className="mt-6 grid border border-ink bg-sheet xl:grid-cols-[minmax(0,0.72fr)_minmax(0,1.28fr)]" aria-labelledby="vdot-heading">
+          <div className="border-b border-ink p-6 sm:p-8 xl:border-b-0 xl:border-r">
             <p className="font-display text-xs font-semibold uppercase text-coral">Performance layer</p>
             <h2 id="vdot-heading" className="mt-2 font-display text-3xl font-semibold text-balance">VDOT-style training pace</h2>
             <p className="mt-3 text-sm leading-6 text-pretty text-ink/55">คำนวณจากผลแข่งหรือ time trial ล่าสุด แยกจาก Garmin VO₂Max และ Threshold เพื่อไม่ให้เพซซ้อมคลาดเคลื่อน</p>
@@ -1191,6 +2486,279 @@ function ProfileView({ metrics, onSaveThreshold, onSaveBenchmark, targets }: { m
         </section>
       </div>
     </div>
+  );
+}
+
+function formatIntegrationTime(value: string | null) {
+  if (!value) return "ยังไม่เคยซิงก์";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "ยังไม่เคยซิงก์";
+  return new Intl.DateTimeFormat("th-TH", {
+    timeZone: "Asia/Bangkok",
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(date);
+}
+
+function ConnectionsPanel({
+  connection,
+  analysisStats,
+  operation,
+  error,
+  onConnect,
+  onSync,
+  onDisconnect,
+  onOpenActivities,
+}: {
+  connection: StravaConnection | null;
+  analysisStats: StravaAnalysisStats;
+  operation: StravaOperation;
+  error: string;
+  onConnect: () => Promise<void>;
+  onSync: () => Promise<StravaSyncResult>;
+  onDisconnect: () => Promise<void>;
+  onOpenActivities: () => void;
+}) {
+  const busy = operation !== "idle";
+  const connected = connection?.status === "connected";
+
+  async function run(action: () => Promise<unknown>, success?: string) {
+    try {
+      await action();
+      if (success) toast.success(success);
+    } catch (nextError) {
+      toast.error(nextError instanceof Error ? nextError.message : "เชื่อมต่อบริการไม่สำเร็จ");
+    }
+  }
+
+  async function runSync() {
+    try {
+      const result = await onSync();
+      const analyzed = result.imported + result.updated;
+      const details = [
+        analyzed > 0 ? `วิเคราะห์ ${analyzed}` : null,
+        result.skipped > 0 ? `ข้อมูลเดิม ${result.skipped}` : null,
+        result.failed > 0 ? `ไม่สำเร็จ ${result.failed}` : null,
+      ].filter(Boolean).join(" · ");
+      toast.success(details ? `Strava sync แล้ว · ${details}` : "ข้อมูล Strava เป็นเวอร์ชันล่าสุดแล้ว");
+    } catch (nextError) {
+      toast.error(nextError instanceof Error ? nextError.message : "ซิงก์ Strava ไม่สำเร็จ");
+    }
+  }
+
+  return (
+    <section className="mt-8 border border-ink bg-sheet" aria-labelledby="connections-heading">
+      <div className="grid gap-4 border-b border-ink/20 p-5 sm:p-6 md:grid-cols-[minmax(0,1fr)_auto] md:items-end">
+        <div>
+          <p className="font-display text-xs font-semibold uppercase text-coral">Automatic data</p>
+          <h2 id="connections-heading" className="mt-1 font-display text-2xl font-semibold text-balance">
+            เชื่อมแหล่งข้อมูลการซ้อม
+          </h2>
+          <p className="mt-2 max-w-2xl text-sm leading-6 text-pretty text-ink/55">
+            ให้กิจกรรมใหม่เข้ามาวิเคราะห์และปรับตารางเอง โดยไม่ต้อง export FIT ทุกครั้ง
+          </p>
+        </div>
+        <span className="inline-flex min-h-9 w-fit items-center gap-2 border border-ink/20 px-3 text-xs font-medium">
+          <ShieldCheck aria-hidden="true" className="size-4 text-moss" />
+          Token อยู่ฝั่ง server เท่านั้น
+        </span>
+      </div>
+
+      <div className="grid gap-px bg-ink/20 lg:grid-cols-2">
+        <article className="bg-sheet p-5 sm:p-6">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-3">
+              <span className="grid size-11 shrink-0 place-items-center bg-coral text-ink">
+                <Activity aria-hidden="true" className="size-5" />
+              </span>
+              <div className="min-w-0">
+                <h3 className="font-display text-xl font-semibold">Strava</h3>
+                <p className="truncate text-xs text-ink/50">
+                  {connected ? connection.athleteName : "OAuth · Activity sync"}
+                </p>
+              </div>
+            </div>
+            <span className={cn(
+              "border px-2.5 py-1 text-xs font-medium",
+              connected
+                ? "border-moss bg-moss text-sheet"
+                : "border-ink/20 bg-fog text-ink/65",
+            )}>
+              {connected ? "เชื่อมแล้ว" : "ยังไม่เชื่อม"}
+            </span>
+          </div>
+
+          {connected ? (
+            <>
+              <dl className="mt-5 grid grid-cols-2 gap-px bg-ink/15 text-sm">
+                <div className="bg-fog p-3">
+                  <dt className="text-xs text-ink/45">Sync ล่าสุด</dt>
+                  <dd className="mt-1 font-medium tabular-nums">{formatIntegrationTime(connection.lastSyncedAt)}</dd>
+                </div>
+                <div className="bg-fog p-3">
+                  <dt className="text-xs text-ink/45">การนำเข้า</dt>
+                  <dd className="mt-1 font-medium">
+                    {!connection.historyBackfilledAt
+                      ? "กำลังเติมประวัติ 90 วัน"
+                      : connection.automaticSync
+                        ? "Webhook อัตโนมัติ"
+                        : "กด Sync เอง"}
+                  </dd>
+                </div>
+              </dl>
+              <div className="mt-4 border border-ink/20 bg-fog p-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <p className="font-display text-sm font-semibold">ข้อมูลที่พร้อมใช้กับ Coach</p>
+                    <p className="mt-1 text-xs leading-5 text-pretty text-ink/55">
+                      คำนวณ pace, HR/Power zone, Easy %, training load และ HR drift แล้ว
+                    </p>
+                  </div>
+                  <strong className="font-display text-3xl font-semibold tabular-nums">
+                    {analysisStats.analyzed}
+                  </strong>
+                </div>
+                <dl className="mt-4 grid grid-cols-2 gap-px bg-ink/15 text-xs sm:grid-cols-4">
+                  <div className="min-w-0 bg-sheet p-3">
+                    <dt className="text-ink/45">การวิ่ง</dt>
+                    <dd className="mt-1 font-display text-base font-semibold tabular-nums">
+                      {analysisStats.runs} · {analysisStats.runDistanceKm.toFixed(1)} กม.
+                    </dd>
+                  </div>
+                  <div className="min-w-0 bg-sheet p-3">
+                    <dt className="text-ink/45">Workout อื่น</dt>
+                    <dd className="mt-1 font-display text-base font-semibold tabular-nums">
+                      {analysisStats.workouts}
+                    </dd>
+                  </div>
+                  <div className="min-w-0 bg-sheet p-3">
+                    <dt className="text-ink/45">มี Heart rate</dt>
+                    <dd className="mt-1 font-display text-base font-semibold tabular-nums">
+                      {analysisStats.withHeartRate}
+                    </dd>
+                  </div>
+                  <div className="min-w-0 bg-sheet p-3">
+                    <dt className="text-ink/45">มี Power</dt>
+                    <dd className="mt-1 font-display text-base font-semibold tabular-nums">
+                      {analysisStats.withPower}
+                    </dd>
+                  </div>
+                </dl>
+                <div className="mt-4 flex flex-col gap-3 border-t border-ink/15 pt-4 sm:flex-row sm:items-center sm:justify-between">
+                  <p className="text-xs text-pretty text-ink/50">
+                    ล่าสุด {analysisStats.latestActivityDate
+                      ? formatThaiDate(analysisStats.latestActivityDate)
+                      : "ยังไม่มีกิจกรรม"}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={onOpenActivities}
+                    className="inline-flex min-h-11 items-center justify-center gap-2 bg-coral px-4 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/85 focus-visible:ring-2 focus-visible:ring-ink"
+                  >
+                    ดูผลวิเคราะห์กิจกรรม
+                    <ChevronRight aria-hidden="true" className="size-4" />
+                  </button>
+                </div>
+              </div>
+              <div className="mt-5 flex flex-col gap-2 sm:flex-row">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void runSync()}
+                  className="inline-flex min-h-11 flex-1 items-center justify-center gap-2 bg-ink px-4 font-display text-sm font-semibold text-sheet outline-none hover:bg-moss focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <RefreshCw aria-hidden="true" className={cn("size-4", operation === "syncing" && "animate-spin motion-reduce:animate-none")} />
+                  {operation === "syncing" ? "กำลังซิงก์…" : "Sync now"}
+                </button>
+                <AlertDialog.Root>
+                  <AlertDialog.Trigger asChild>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      className="inline-flex min-h-11 items-center justify-center gap-2 border border-ink/25 px-4 font-display text-sm font-semibold outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <Unplug aria-hidden="true" className="size-4" />
+                      ยกเลิกการเชื่อม
+                    </button>
+                  </AlertDialog.Trigger>
+                  <AlertDialog.Portal>
+                    <AlertDialog.Overlay className="fixed inset-0 z-40 bg-ink/70" />
+                    <AlertDialog.Content className="fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 border border-ink bg-sheet p-6 shadow-xl outline-none">
+                      <AlertDialog.Title className="font-display text-2xl font-semibold text-balance">
+                        ยกเลิกการเชื่อม Strava?
+                      </AlertDialog.Title>
+                      <AlertDialog.Description className="mt-3 text-sm leading-6 text-pretty text-ink/60">
+                        ระบบจะหยุดรับกิจกรรมใหม่และเพิกถอน token แต่ข้อมูลที่วิเคราะห์แล้วจะยังอยู่ใน Training log
+                      </AlertDialog.Description>
+                      <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+                        <AlertDialog.Cancel className="min-h-11 border border-ink/25 px-4 font-display text-sm font-semibold outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral">
+                          กลับ
+                        </AlertDialog.Cancel>
+                        <AlertDialog.Action
+                          onClick={() => void run(onDisconnect, "ยกเลิกการเชื่อม Strava แล้ว")}
+                          className="min-h-11 bg-coral px-4 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/80 focus-visible:ring-2 focus-visible:ring-ink"
+                        >
+                          ยืนยันยกเลิก
+                        </AlertDialog.Action>
+                      </div>
+                    </AlertDialog.Content>
+                  </AlertDialog.Portal>
+                </AlertDialog.Root>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="mt-5 text-sm leading-6 text-pretty text-ink/60">
+                กดครั้งเดียวเพื่ออนุญาตอ่านกิจกรรมทั้งหมด รวมกิจกรรมแบบ Only You แล้วระบบจะนำเข้าประวัติช่วงล่าสุดให้
+              </p>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void run(onConnect)}
+                className="mt-5 inline-flex min-h-11 w-full items-center justify-center gap-2 bg-coral px-5 font-display text-sm font-semibold text-ink outline-none hover:bg-coral/85 focus-visible:ring-2 focus-visible:ring-ink disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {operation === "connecting"
+                  ? <RefreshCw aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
+                  : <Link2 aria-hidden="true" className="size-4" />}
+                {operation === "connecting" ? "กำลังไป Strava…" : "Connect with Strava"}
+              </button>
+            </>
+          )}
+
+          {error && (
+            <p role="alert" className="mt-4 border-l-4 border-coral bg-coral/10 px-4 py-3 text-sm leading-6 text-pretty">
+              {error}
+            </p>
+          )}
+        </article>
+
+        <article className="bg-fog p-5 sm:p-6">
+          <div className="flex items-center gap-3">
+            <span className="grid size-11 shrink-0 place-items-center border border-ink bg-sheet">
+              <Cloud aria-hidden="true" className="size-5" />
+            </span>
+            <div>
+              <h3 className="font-display text-xl font-semibold">Garmin Connect</h3>
+              <p className="text-xs text-ink/50">เส้นทางที่ใช้ได้ตอนนี้</p>
+            </div>
+          </div>
+          <div className="mt-5 border-l-4 border-moss bg-sheet px-4 py-3">
+            <p className="font-display text-sm font-semibold">Garmin → Strava → แอปนี้</p>
+            <p className="mt-1 text-xs leading-5 text-pretty text-ink/55">
+              เปิด auto-share จาก Garmin Connect ไป Strava แล้วกิจกรรมจะเข้าระบบผ่าน webhook โดยไม่ต้องเปิดคอม
+            </p>
+          </div>
+          <p className="mt-4 text-sm leading-6 text-pretty text-ink/60">
+            Garmin API โดยตรงต้องสมัครและผ่านการอนุมัติจาก Garmin Developer Program จึงไม่ใช่ key ส่วนตัวที่เปิดใช้ได้ทันที
+          </p>
+          <p className="mt-4 border-t border-ink/15 pt-4 text-xs leading-5 text-pretty text-ink/50">
+            Training Readiness, Sleep Score และ Body Battery ไม่ได้มากับ Strava; ตอนนี้ยังใช้ภาพ Garmin หรือกรอกเช้าแยกตามเดิม
+          </p>
+        </article>
+      </div>
+    </section>
   );
 }
 
@@ -1399,7 +2967,7 @@ function BenchmarkDialog({ metrics, onSave, children }: { metrics: AthleteMetric
                   </AlertDialog.Trigger>
                   <AlertDialog.Portal>
                     <AlertDialog.Overlay className="fixed inset-0 z-50 bg-ink/70" />
-                    <AlertDialog.Content className="fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 border border-ink bg-sheet p-6 shadow-xl outline-none sm:p-8">
+                    <AlertDialog.Content className="fixed left-1/2 top-1/2 z-50 max-h-[90dvh] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 overflow-y-auto border border-ink bg-sheet p-6 shadow-xl outline-none sm:p-8">
                       <AlertDialog.Title className="font-display text-2xl font-semibold text-balance">ลบ benchmark นี้?</AlertDialog.Title>
                       <AlertDialog.Description className="mt-3 text-sm leading-6 text-pretty text-ink/60">VDOT-style pace จะถูกล้างออกจากโปรไฟล์บน cloud แต่ข้อมูล Threshold และ check-in จะไม่เปลี่ยน</AlertDialog.Description>
                       <div className="mt-7 grid gap-3 sm:grid-cols-2">
@@ -1419,7 +2987,19 @@ function BenchmarkDialog({ metrics, onSave, children }: { metrics: AthleteMetric
   );
 }
 
-function CheckInDialog({ session, existing, onSave, children }: { session: Session; existing?: CheckIn; onSave: (value: CheckIn) => Promise<void>; children: React.ReactNode }) {
+function CheckInDialog({
+  session,
+  existing,
+  objectiveActuals,
+  onSave,
+  children,
+}: {
+  session: Session;
+  existing?: CheckIn;
+  objectiveActuals?: ActivityActuals;
+  onSave: (value: CheckIn) => Promise<void>;
+  children: React.ReactNode;
+}) {
   const [open, setOpen] = useState(false);
   const [rpe, setRpe] = useState(existing?.rpe ?? 3);
   const [soreness, setSoreness] = useState(existing?.soreness ?? 1);
@@ -1427,17 +3007,40 @@ function CheckInDialog({ session, existing, onSave, children }: { session: Sessi
   const [pain, setPain] = useState(existing?.pain ?? false);
   const [note, setNote] = useState(existing?.note ?? "");
   const suggestedMinutes = session.detail.match(/\d+/)?.[0] ?? "";
-  const [actualMinutes, setActualMinutes] = useState(existing?.actualMinutes ?? suggestedMinutes);
-  const [distanceKm, setDistanceKm] = useState(existing?.distanceKm ?? "");
+  const [actualMinutes, setActualMinutes] = useState(existing?.actualMinutes ?? objectiveActuals?.minutes ?? suggestedMinutes);
+  const [distanceKm, setDistanceKm] = useState(existing?.distanceKm ?? objectiveActuals?.distanceKm ?? "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+
+  function resetDraft() {
+    setRpe(existing?.rpe ?? 3);
+    setSoreness(existing?.soreness ?? 1);
+    setSleep(existing?.sleep ?? "7");
+    setPain(existing?.pain ?? false);
+    setNote(existing?.note ?? "");
+    setActualMinutes(existing?.actualMinutes ?? objectiveActuals?.minutes ?? suggestedMinutes);
+    setDistanceKm(existing?.distanceKm ?? objectiveActuals?.distanceKm ?? "");
+    setError("");
+  }
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     setSaving(true);
     setError("");
     try {
-      await onSave({ sessionId: session.id, rpe, soreness, sleep, pain, note, actualMinutes, distanceKm, completedAt: new Date().toISOString() });
+      await onSave({
+        sessionId: session.id,
+        plannedFor: session.plannedFor,
+        workoutKind: session.kind,
+        rpe,
+        soreness,
+        sleep,
+        pain,
+        note,
+        actualMinutes,
+        distanceKm,
+        completedAt: new Date().toISOString(),
+      });
       setOpen(false);
       toast.success("บันทึก check‑in ขึ้น cloud แล้ว");
     } catch (nextError) {
@@ -1448,13 +3051,19 @@ function CheckInDialog({ session, existing, onSave, children }: { session: Sessi
   }
 
   return (
-    <Dialog.Root open={open} onOpenChange={setOpen}>
+    <Dialog.Root
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (nextOpen) resetDraft();
+        setOpen(nextOpen);
+      }}
+    >
       <Dialog.Trigger asChild>{children}</Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/70" />
         <Dialog.Content className="fixed left-1/2 top-1/2 z-50 max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 overflow-y-auto border border-ink bg-sheet p-6 shadow-xl outline-none sm:p-8">
           <div className="flex items-start justify-between gap-4">
-            <div><Dialog.Description className="font-display text-xs font-semibold uppercase text-coral">Post-session check‑in</Dialog.Description><Dialog.Title className="mt-1 font-display text-2xl font-semibold text-balance">{session.title}</Dialog.Title></div>
+            <div><Dialog.Description className="font-display text-xs font-semibold uppercase text-coral">Post-session check‑in · {formatThaiWeekdayDate(session.plannedFor, { weekday: "short" })}</Dialog.Description><Dialog.Title className="mt-1 font-display text-2xl font-semibold text-balance">{session.title}</Dialog.Title></div>
             <Dialog.Close className="grid size-11 shrink-0 place-items-center border border-ink/20 outline-none hover:bg-fog focus-visible:ring-2 focus-visible:ring-coral" aria-label="ปิด"><X aria-hidden="true" className="size-5" /></Dialog.Close>
           </div>
 
@@ -1481,7 +3090,7 @@ function RangeField({ label, value, min, max, hint, onChange }: { label: string;
   return (
     <label className="grid gap-2 text-sm font-medium">
       <span className="flex items-center justify-between"><span>{label}</span><strong className="font-display text-2xl font-semibold tabular-nums">{value}</strong></span>
-      <input type="range" min={min} max={max} value={value} onChange={(event) => onChange(Number(event.target.value))} className="w-full accent-coral" />
+      <input type="range" min={min} max={max} value={value} onChange={(event) => onChange(Number(event.target.value))} className="min-h-11 w-full accent-coral" />
       <span className="text-xs font-normal text-ink/45">{hint}</span>
     </label>
   );

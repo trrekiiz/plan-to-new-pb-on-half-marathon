@@ -1,5 +1,6 @@
 @import url("https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=IBM+Plex+Sans+Thai:wght@400;500;600&display=swap");
 @import "tailwindcss";
+@source not "../api/activity/process.js";
 
 @theme {
   --font-sans: "IBM Plex Sans Thai", sans-serif;
@@ -21,9 +22,13 @@
 }
 
 * { box-sizing: border-box; }
-html { background: #151614; }
-body { margin: 0; min-width: 320px; min-height: 100dvh; background: #f1eee5; }
-button, input, textarea { font: inherit; }
+html {
+  background: #151614;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+body { margin: 0; min-height: 100dvh; background: #f1eee5; }
+button, input, textarea, select { font: inherit; }
 button, [role="button"] { -webkit-tap-highlight-color: transparent; }
 ::selection { color: #151614; background: #ff6b43; }
 
